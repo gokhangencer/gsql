@@ -919,20 +919,23 @@ impl Workspace {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.active_tab().is_some_and(|t| t.read(cx).is_running());
         let theme_icon = if cx.theme().is_dark() { IconName::Sun } else { IconName::Moon };
+        // Windows takes the title bar for a handle that moves the window and keeps the clicks on it, also
+        // those on a button, unless the button covers the bar.
+        let clickable = |button: Button| div().occlude().child(button);
         TitleBar::new().child(
             h_flex()
                 .w_full()
                 .gap_1()
                 .pr_2()
-                .child(
+                .child(clickable(
                     Button::new("sidebar").ghost().small().icon(IconName::PanelLeft).tooltip("Sidebar").on_click(
                         cx.listener(|this, _, _, cx| {
                             this.show_sidebar = !this.show_sidebar;
                             cx.notify();
                         }),
                     ),
-                )
-                .child(
+                ))
+                .child(clickable(
                     Button::new("run")
                         .ghost()
                         .small()
@@ -941,9 +944,9 @@ impl Workspace {
                         .tooltip("F5")
                         .loading(running)
                         .on_click(cx.listener(|this, _, w, cx| this.run_query(w, cx))),
-                )
+                ))
                 .when(running, |bar| {
-                    bar.child(
+                    bar.child(clickable(
                         Button::new("stop")
                             .danger()
                             .small()
@@ -951,25 +954,25 @@ impl Workspace {
                             .label("Stop")
                             .tooltip("Shift+F5")
                             .on_click(cx.listener(|this, _, _, cx| this.with_tab(cx, |tab, cx| tab.cancel(cx)))),
-                    )
+                    ))
                 })
                 .child(div().flex_1())
-                .child(
+                .child(clickable(
                     Button::new("keymap")
                         .ghost()
                         .small()
                         .icon(LucideIcon::Keyboard)
                         .tooltip("Edit shortcuts")
                         .on_click(cx.listener(|this, _, w, cx| this.edit_keymap(w, cx))),
-                )
-                .child(
+                ))
+                .child(clickable(
                     Button::new("theme")
                         .ghost()
                         .small()
                         .icon(theme_icon)
                         .tooltip("Light / dark")
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_theme(w, cx))),
-                ),
+                )),
         )
     }
 
