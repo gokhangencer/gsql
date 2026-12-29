@@ -1,0 +1,1005 @@
+//! Drives the real window with simulated keystrokes. Queries run against LocalDB.
+
+use std::{sync::Arc, time::Duration};
+
+use gpui::{AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext};
+use gpui_component::{Root, WindowExt as _};
+
+use super::{Link, QueryTab, Workspace, connect::ConnectForm, keymap};
+use crate::{
+    git::{Staged, tests::Repository},
+    db::{Auth, ConnectOptions, Engine},
+    store::{SavedConnection, Store},
+};
+
+fn open(store: &Arc<Store>, cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+    // Keeps the developer's own keymap out of the tests.
+    unsafe { std::env::set_var("GSQL_DATA_DIR", std::env::temp_dir().join("gsql-no-such-dir")) };
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        assert_eq!(keymap::load(cx), None);
+    });
+    let store = store.clone();
+    let mut workspace = None;
+    let window = cx.add_window(|window, cx| {
+        let w = cx.new(|cx| Workspace::new(store, window, cx));
+        workspace = Some(w.clone());
+        Root::new(w, window, cx)
+    });
+    let cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    (workspace.unwrap(), cx)
+}
+
+fn active(w: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<QueryTab> {
+    w.read_with(cx, |w, _| w.active_tab().unwrap().clone())
+}
+
+fn text(w: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    let tab = active(w, cx);
+    tab.read_with(cx, |t, cx| t.text(cx))
+}
+
+/// Waits for the database thread, which the deterministic test executor does not control.
+fn wait(cx: &mut VisualTestContext, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn connect(w: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    // Lets the database thread wake tasks of the test executor.
+    cx.executor().allow_parking();
+    let tab = active(w, cx);
+    let options = ConnectOptions {
+        engine: Engine::SqlServer,
+        server: r"(localdb)\MSSQLLocalDB".into(),
+        database: String::new(),
+        auth: Auth::Windows,
+        encrypt: true,
+        trust_cert: false,
+    };
+    tab.update_in(cx, |t, window, cx| t.connect(options, window, cx));
+    wait(cx, "connection", |cx| tab.read_with(cx, |t, _| t.link == Link::Online));
+}
+
+fn run(w: &Entity<Workspace>, keys: &str, cx: &mut VisualTestContext) -> Entity<QueryTab> {
+    let tab = active(w, cx);
+    cx.simulate_keystrokes(keys);
+    // `elapsed` is cleared by a new run and set when it ends.
+    wait(cx, "query", |cx| tab.read_with(cx, |t, _| !t.is_running() && t.elapsed.is_some()));
+    tab
+}
+
+fn cell(tab: &Entity<QueryTab>, result: usize, cx: &mut VisualTestContext) -> Option<String> {
+    tab.read_with(cx, |t, cx| {
+        let set = &t.results[result].read(cx).delegate().set;
+        set.cell(0, 0).map(str::to_string)
+    })
+}
+
+#[gpui::test]
+fn unsaved_text_survives_a_restart(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut vcx) = open(&store, cx);
+    vcx.simulate_input("select 'first'");
+    vcx.simulate_keystrokes("ctrl-n");
+    vcx.simulate_input("select 'second'");
+    // Only the autosave timer runs here, as in a crash without a clean shutdown.
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    let saved: Vec<String> = store.load_tabs().unwrap().into_iter().map(|t| t.text).collect();
+    assert_eq!(saved, ["select 'first'", "select 'second'"]);
+    drop(w);
+
+    let (w, mut vcx) = open(&store, cx);
+    assert_eq!(text(&w, &mut vcx), "select 'second'", "the active tab is restored");
+    vcx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(text(&w, &mut vcx), "select 'first'");
+    vcx.simulate_keystrokes("ctrl-n");
+    assert_eq!(active(&w, &mut vcx).read_with(&vcx, |t, _| t.title.to_string()), "Query 3");
+}
+
+#[gpui::test]
+fn closed_tab_goes_to_history_and_can_be_reopened(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    cx.simulate_input("select 'draft'");
+    click("tab-0", MouseButton::Middle, Modifiers::default(), 1, &mut cx);
+    assert_eq!(text(&w, &mut cx), "select 'draft'", "asks before closing changed text");
+    cx.simulate_keystrokes("escape");
+    // The editor gets the focus back when the dialog has faded out.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert_eq!(text(&w, &mut cx), "select 'draft'", "Escape keeps the tab");
+    cx.simulate_keystrokes("ctrl-f4");
+    assert_eq!(text(&w, &mut cx), "select 'draft'");
+    // Cancel has the focus, so a stray Enter closes nothing.
+    press_enter(&mut cx);
+    assert_eq!(text(&w, &mut cx), "select 'draft'");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.simulate_keystrokes("ctrl-f4 tab");
+    press_enter(&mut cx);
+    assert_eq!(text(&w, &mut cx), "");
+    let history = store.search_history("draft", 10).unwrap();
+    assert_eq!((history.len(), history[0].outcome.as_str()), (1, "draft"));
+    cx.simulate_keystrokes("ctrl-shift-t");
+    assert_eq!(text(&w, &mut cx), "select 'draft'");
+}
+
+#[gpui::test]
+fn editing_shortcuts(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    cx.simulate_input("select a");
+    cx.simulate_keystrokes("ctrl-k ctrl-c");
+    assert_eq!(text(&w, &mut cx), "--select a");
+    cx.simulate_keystrokes("ctrl-k ctrl-u");
+    assert_eq!(text(&w, &mut cx), "select a");
+    cx.simulate_keystrokes("ctrl-a ctrl-shift-u");
+    assert_eq!(text(&w, &mut cx), "SELECT A");
+    cx.simulate_keystrokes("ctrl-shift-l");
+    assert_eq!(text(&w, &mut cx), "select a");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&w, &mut cx), "SELECT A", "each edit is one undo step");
+}
+
+#[gpui::test]
+fn runs_script_selection_and_records_history(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    assert_eq!(store.connections().unwrap().len(), 1, "a working connection is remembered");
+
+    cx.simulate_input("select 11 select 22");
+    let tab = run(&w, "f5", cx);
+    assert_eq!((cell(&tab, 0, cx), cell(&tab, 1, cx)), (Some("11".into()), Some("22".into())));
+    assert_eq!(tab.read_with(cx, |t, _| t.active_result), 0, "the first result is shown");
+
+    // Select the last nine characters and run only those.
+    cx.simulate_keystrokes("shift-ctrl-left shift-ctrl-left");
+    let tab = run(&w, "ctrl-e", cx);
+    assert_eq!(tab.read_with(cx, |t, _| t.results.len()), 1);
+    assert_eq!(cell(&tab, 0, cx), Some("22".into()));
+
+    let history: Vec<String> = store.search_history("", 10).unwrap().into_iter().map(|e| e.sql).collect();
+    assert_eq!(history, ["select 22", "select 11 select 22"]);
+
+    let shown = |cx: &mut VisualTestContext| tab.read_with(cx, |t, _| t.show_results);
+    assert!(shown(cx));
+    cx.simulate_keystrokes("ctrl-r");
+    assert!(!shown(cx));
+}
+
+#[gpui::test]
+fn cancel_and_open_transaction(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    cx.simulate_input("begin tran waitfor delay '00:01'");
+    let tab = active(&w, cx);
+    cx.simulate_keystrokes("f5");
+    assert!(tab.read_with(cx, |t, _| t.is_running()));
+    std::thread::sleep(Duration::from_millis(500));
+    cx.simulate_keystrokes("shift-f5");
+    wait(cx, "cancel", |cx| tab.read_with(cx, |t, _| !t.is_running()));
+    assert_eq!(store.search_history("", 1).unwrap()[0].outcome, "cancelled");
+    assert!(tab.read_with(cx, |t, _| t.link == Link::Online && t.transaction));
+
+    // An open transaction must not be lost by a stray Ctrl+F4.
+    cx.simulate_keystrokes("ctrl-f4");
+    assert_eq!(active(&w, cx), tab);
+}
+
+#[gpui::test]
+fn suggestions_come_from_the_connected_database(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    connect(&w, &mut cx);
+    let tab = active(&w, &mut cx);
+    let items = |cx: &mut VisualTestContext| {
+        tab.read_with(cx, |t, cx| {
+            let menu = t.editor.read(cx).completion_menu_state();
+            menu.items.iter().filter(|_| menu.open).map(|i| i.label.clone()).collect::<Vec<_>>()
+        })
+    };
+    cx.simulate_input("sel");
+    wait(&mut cx, "keyword", |cx| items(cx) == ["SELECT"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&w, &mut cx), "select");
+
+    // msdb always exists and has user tables of its own.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("use msdb");
+    run(&w, "f5", &mut cx);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("select * from gsql_none g where g.x = 1 ");
+    assert_eq!(items(&mut cx), Vec::<String>::new());
+    cx.simulate_keystrokes("ctrl-space");
+    wait(&mut cx, "menu on request", |cx| items(cx).contains(&"AND".to_string()));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(items(&mut cx), Vec::<String>::new());
+}
+
+#[gpui::test]
+fn explorer_browses_and_completes_a_database(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    connect(&w, &mut cx);
+    let db = format!("gsql_ui_{}", std::process::id());
+    let explorer = w.read_with(&cx, |w, _| w.explorer.clone());
+    let click = |label: &str, double: bool, cx: &mut VisualTestContext| {
+        explorer.update(cx, |e, cx| e.click_label(label, double, cx));
+        cx.run_until_parked();
+    };
+    let sees = |label: &str, cx: &mut VisualTestContext| {
+        wait(cx, label, |cx| explorer.read_with(cx, |e, _| e.labels().iter().any(|l| l == label)));
+    };
+    let script = |sql: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("ctrl-a");
+        let tab = active(&w, cx);
+        tab.update_in(cx, |t, window, cx| t.editor.update(cx, |e, cx| e.replace(sql.to_string(), window, cx)));
+        let tab = run(&w, "f5", cx);
+        tab.read_with(cx, |t, _| t.messages.iter().map(|m| m.1.to_string()).collect::<Vec<_>>().join("\n"))
+    };
+
+    script(&format!("CREATE DATABASE {db};"), &mut cx);
+    let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        script(&format!("USE {db};\nGO\nCREATE TABLE Pet (PetId int PRIMARY KEY, Nick varchar(9));\nGO\nINSERT Pet VALUES (7, 'x');"), &mut cx);
+        click(r"(localdb)\MSSQLLocalDB", false, &mut cx);
+        sees(&db, &mut cx);
+        click(&db, false, &mut cx);
+        sees("Tables", &mut cx);
+        click("Tables", false, &mut cx);
+        click("dbo.Pet", false, &mut cx);
+        sees("Nick", &mut cx);
+
+        // A schema change shows up without a manual refresh.
+        script("CREATE TABLE Owner (Id int);", &mut cx);
+        sees("dbo.Owner", &mut cx);
+
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("select p.ni from Pet p");
+        for _ in 0.." from Pet p".len() {
+            cx.simulate_keystrokes("left");
+        }
+        cx.simulate_keystrokes("ctrl-space");
+        let tab = active(&w, &mut cx);
+        wait(&mut cx, "column", |cx| {
+            tab.read_with(cx, |t, cx| t.editor.read(cx).completion_menu_state().open)
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&w, &mut cx), "select p.Nick from Pet p");
+        click("PetId", true, &mut cx);
+        assert_eq!(text(&w, &mut cx), "select p.NickPetId from Pet p");
+
+        // Opens its own tab in the object's database.
+        let saved = w.read_with(&cx, |w, _| w.connections[0].clone());
+        explorer.update(&mut cx, |_, cx| {
+            cx.emit(super::ExplorerEvent::Query { connection: saved, database: Some(db.clone()), sql: "SELECT * FROM dbo.Pet".into(), run: true })
+        });
+        cx.run_until_parked();
+        let tab = active(&w, &mut cx);
+        wait(&mut cx, "rows", |cx| tab.read_with(cx, |t, _| t.elapsed.is_some()));
+        assert_eq!(cell(&tab, 0, &mut cx).as_deref(), Some("7"));
+    }));
+    let left = script(&format!("USE master; ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db}; SELECT DB_ID('{db}');"), &mut cx);
+    if let Err(panic) = check {
+        eprintln!("cleanup: {left}");
+        std::panic::resume_unwind(panic);
+    }
+    let tab = active(&w, &mut cx);
+    assert_eq!(cell(&tab, 0, &mut cx).as_deref(), None, "dropped: {left}");
+}
+
+#[gpui::test]
+fn cells_are_edited_and_saved(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    let db = format!("gsql_edit_{}", std::process::id());
+    let script = |sql: &str, cx: &mut VisualTestContext| {
+        let tab = active(&w, cx);
+        tab.update_in(cx, |t, window, cx| {
+            t.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
+            t.editor.update(cx, |e, cx| e.focus(window, cx));
+        });
+        run(&w, "f5", cx)
+    };
+    let shown = |tab: &Entity<QueryTab>, row: usize, col: usize, cx: &mut VisualTestContext| {
+        tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().value(row, col).map(str::to_string))
+    };
+    let select = |tab: &Entity<QueryTab>, row: usize, col: usize, cx: &mut VisualTestContext| {
+        tab.update_in(cx, |t, window, cx| {
+            t.results[0].update(cx, |g, cx| g.set_selected_cell(row, col + 1, cx));
+            t.focus_results(window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let edits = |tab: &Entity<QueryTab>, cx: &mut VisualTestContext| {
+        tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().edits.len())
+    };
+    let editing = |tab: &Entity<QueryTab>, cx: &mut VisualTestContext| {
+        tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().editor.is_some())
+    };
+
+    script(&format!("CREATE DATABASE {db};"), cx);
+    let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        script(&format!("USE {db};\nGO\nCREATE TABLE Pet (Id int PRIMARY KEY, Nick varchar(9) NULL, Price decimal(9,2) NOT NULL);\nGO\nINSERT Pet VALUES (1, 'a', 1), (2, NULL, 2);"), cx);
+        let tab = script("SELECT * FROM Pet", cx);
+
+        // F2 edits, Escape takes back, Enter keeps.
+        select(&tab, 0, 1, cx);
+        cx.simulate_keystrokes("f2");
+        wait(cx, "editor", |cx| editing(&tab, cx));
+        cx.simulate_input("zzz");
+        cx.simulate_keystrokes("escape");
+        assert!(!editing(&tab, cx));
+        assert_eq!((shown(&tab, 0, 1, cx).as_deref(), edits(&tab, cx)), (Some("a"), 0));
+        cx.simulate_keystrokes("enter");
+        assert!(editing(&tab, cx));
+        cx.simulate_input("O'x");
+        cx.simulate_keystrokes("enter");
+        assert_eq!((shown(&tab, 0, 1, cx).as_deref(), edits(&tab, cx)), (Some("O'x"), 1));
+
+        // An untouched NULL stays NULL.
+        select(&tab, 1, 1, cx);
+        cx.simulate_keystrokes("enter");
+        assert!(editing(&tab, cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!((shown(&tab, 1, 1, cx), edits(&tab, cx)), (None, 1));
+        select(&tab, 1, 2, cx);
+        cx.simulate_keystrokes("f2");
+        cx.simulate_input("3.456");
+        // Saves with the editor still open.
+        cx.simulate_keystrokes("ctrl-s");
+        assert_eq!(edits(&tab, cx), 2);
+        cx.run_until_parked();
+        press_enter(cx);
+        wait(cx, "save", |cx| tab.read_with(cx, |t, _| t.saving.is_none()) && edits(&tab, cx) == 0);
+        assert_eq!(shown(&tab, 1, 2, cx).as_deref(), Some("3.46"), "what the server made of it");
+        assert!(store.search_history("UPDATE Pet", 9).unwrap()[0].sql.contains("O''x"));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        // A second change must find the row by its present values. NULL only where allowed.
+        tab.update_in(cx, |t, window, cx| {
+            t.set_null(0, 1, window, cx);
+            t.set_null(0, 2, window, cx);
+        });
+        assert_eq!((shown(&tab, 0, 1, cx), edits(&tab, cx)), (None, 1));
+
+        // Running again asks first.
+        tab.update_in(cx, |t, window, cx| t.run(window, cx));
+        cx.run_until_parked();
+        assert!(!tab.read_with(cx, |t, _| t.is_running()));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(edits(&tab, cx), 1);
+
+        // An error keeps the change and says what happened.
+        tab.update_in(cx, |t, _, cx| {
+            t.set_value(0, 1, "much too long".into(), cx);
+            t.store_changes(cx);
+        });
+        wait(cx, "error", |cx| tab.read_with(cx, |t, _| t.saving.is_none()));
+        assert_eq!(edits(&tab, cx), 1);
+        tab.read_with(cx, |t, _| assert!(t.messages.last().unwrap().1.contains("Nothing was saved")));
+        tab.update_in(cx, |t, _, cx| t.discard_edits(cx));
+
+        let tab = script("SELECT * FROM Pet", cx);
+        assert_eq!(
+            (shown(&tab, 0, 1, cx).as_deref(), shown(&tab, 1, 1, cx), shown(&tab, 1, 2, cx).as_deref()),
+            (Some("O'x"), None, Some("3.46"))
+        );
+        // An empty table whose numbers come from the server, without a primary key.
+        script("CREATE TABLE Test (Id bigint IDENTITY NOT NULL, Name varchar(255), Note varchar(9));", cx);
+        let tab = script("-- all\nSELECT * FROM dbo.Test", cx);
+        let rows = |cx: &mut VisualTestContext| tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().shown_rows());
+        let changes = |cx: &mut VisualTestContext| tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().change_count());
+        let save = |cx: &mut VisualTestContext| {
+            tab.update_in(cx, |t, _, cx| t.store_changes(cx));
+            wait(cx, "save", |cx| tab.read_with(cx, |t, _| t.saving.is_none()));
+        };
+        tab.update_in(cx, |t, window, cx| t.add_row(window, cx));
+        wait(cx, "new row", |cx| editing(&tab, cx));
+        // Tab goes on to the next column, and Insert to the next row.
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("n1");
+        cx.simulate_keystrokes("enter insert");
+        assert!(editing(&tab, cx));
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("shift-tab");
+        assert!(!editing(&tab, cx), "the first column belongs to the server");
+        assert_eq!((rows(cx), changes(cx)), (2, 2));
+        save(cx);
+        assert_eq!(changes(cx), 0);
+        assert_eq!((shown(&tab, 0, 0, cx).as_deref(), shown(&tab, 0, 2, cx).as_deref()), (Some("1"), Some("n1")));
+        assert_eq!((shown(&tab, 1, 0, cx).as_deref(), shown(&tab, 1, 2, cx)), (Some("2"), None));
+
+        // Saved rows can be edited at once. A deleted one goes away when saved.
+        select(&tab, 1, 1, cx);
+        cx.simulate_keystrokes("f2");
+        cx.simulate_input("TWO");
+        cx.simulate_keystrokes("enter");
+        select(&tab, 0, 1, cx);
+        cx.simulate_keystrokes("delete");
+        assert_eq!((rows(cx), changes(cx)), (2, 2));
+        cx.simulate_keystrokes("delete");
+        assert_eq!(changes(cx), 1, "Delete again keeps the row");
+        cx.simulate_keystrokes("delete");
+        save(cx);
+        assert_eq!((rows(cx), changes(cx)), (1, 0));
+        // The line on the screen is now another row than its number says.
+        select(&tab, 0, 1, cx);
+        cx.simulate_keystrokes("f2");
+        cx.simulate_input("2");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(shown(&tab, 1, 1, cx).as_deref(), Some("2"));
+        // A new row that is not wanted after all.
+        cx.simulate_keystrokes("insert escape delete");
+        assert_eq!((rows(cx), changes(cx)), (1, 1));
+        save(cx);
+        let tab = script("SELECT * FROM dbo.Test", cx);
+        assert_eq!((shown(&tab, 0, 0, cx).as_deref(), shown(&tab, 0, 1, cx).as_deref()), (Some("2"), Some("2")));
+        assert_eq!(shown(&tab, 1, 0, cx), None);
+
+        // Not a plain table.
+        let tab = script("SELECT Id, COUNT(*) FROM Pet GROUP BY Id", cx);
+        select(&tab, 0, 1, cx);
+        cx.simulate_keystrokes("f2");
+        wait(cx, "refusal", |cx| tab.read_with(cx, |t, _| matches!(t.origin.target, Some(Err(_)))));
+        assert!(!editing(&tab, cx));
+    }));
+    let tab = active(&w, cx);
+    tab.update(cx, |t, cx| t.discard_edits(cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    let tab = script(&format!("USE master; ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db}; SELECT DB_ID('{db}');"), cx);
+    let left = cell(&tab, 0, cx);
+    if let Err(panic) = check {
+        eprintln!("cleanup left: {left:?}");
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(left, None);
+}
+
+#[gpui::test]
+fn file_tree_opens_folders_and_files(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("gsql-files-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("b.sql"), "select 'b'").unwrap();
+    std::fs::write(root.join("sub").join("a.sql"), "select 'a'").unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_setting(super::FOLDER, &root.to_string_lossy()).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let tree = w.read_with(&cx, |w, _| w.file_tree.clone());
+    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "b.sql"]);
+    tree.update(&mut cx, |t, cx| t.click(root.join("sub"), true, cx));
+    cx.run_until_parked();
+    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "a.sql", "b.sql"]);
+    tree.update(&mut cx, |t, cx| t.click(root.join("sub").join("a.sql"), false, cx));
+    cx.run_until_parked();
+    assert_eq!(text(&w, &mut cx), "select 'a'");
+
+    tree.update(&mut cx, |t, cx| t.collapse_all(cx));
+    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "b.sql"]);
+    tree.update(&mut cx, |t, cx| t.close_root(cx));
+    cx.run_until_parked();
+    assert!(tree.read_with(&cx, |t, _| t.names()).is_empty());
+    assert_eq!(text(&w, &mut cx), "select 'a'", "open files stay open");
+    assert_eq!(store.setting(super::FOLDER).unwrap().as_deref(), Some(""), "stays closed after a restart");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[gpui::test]
+fn git_panel_shows_stages_and_commits(cx: &mut TestAppContext) {
+    let repo = Repository::new("ui");
+    repo.write("a.sql", "select 1\r\nselect 2\r\n");
+    repo.write("sub/b.sql", "select 'b'");
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_setting(super::FOLDER, &repo.0.to_string_lossy()).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    let git = w.read_with(cx, |w, _| w.git.clone());
+    assert!(git.read_with(cx, |g, _| g.status.is_none()), "Git does not run while the panel is hidden");
+    let staged = || repo.states().into_iter().map(|s| s.2).collect::<Vec<_>>();
+    let diff = |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.diff.clone());
+
+    cx.simulate_keystrokes("ctrl-alt-g");
+    cx.run_until_parked();
+    assert_eq!(git.read_with(cx, |g, _| g.ready().unwrap().changes.len()), 2);
+
+    // Space includes a file, Enter shows it.
+    cx.simulate_keystrokes("down space");
+    cx.run_until_parked();
+    assert_eq!(staged(), [Staged::Yes, Staged::No]);
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(staged(), [Staged::No, Staged::No]);
+    cx.simulate_keystrokes("space enter");
+    cx.run_until_parked();
+    let view = diff(cx).unwrap();
+    assert_eq!(view.read_with(cx, |d, _| d.lines.clone().unwrap().unwrap().len()), 2);
+
+    // The box stages without opening the file.
+    w.update(cx, |w, cx| {
+        w.diff = None;
+        cx.notify();
+    });
+    click("stage-1", MouseButton::Left, Modifiers::default(), 1, cx);
+    assert_eq!(staged(), [Staged::Yes, Staged::Yes]);
+    click("stage-1", MouseButton::Left, Modifiers::default(), 1, cx);
+    assert_eq!(staged(), [Staged::Yes, Staged::No]);
+    assert!(diff(cx).is_none());
+    git.update_in(cx, |g, _, cx| cx.emit(super::GitEvent::Show(g.ready().unwrap().changes[0].clone())));
+
+    // Ctrl+Enter commits here instead of running the query behind it.
+    git.update_in(cx, |g, window, cx| g.message.update(cx, |m, cx| m.focus(window, cx)));
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(repo.states().len(), 2, "not without a message");
+    cx.simulate_input("first");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    assert_eq!(repo.states().len(), 1);
+    git.read_with(cx, |g, cx| {
+        assert_eq!((g.problem.clone(), g.message.read(cx).value().to_string()), (None, String::new()));
+        assert!(!g.is_working());
+    });
+    assert!(diff(cx).is_none(), "a committed file has no difference any more");
+
+    // Unsaved text is not in the commit, which is worth a question.
+    w.update_in(cx, |w, window, cx| w.open_path(repo.0.join("a.sql"), window, cx));
+    cx.simulate_input("-- x");
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    let changes = git.read_with(cx, |g, _| g.ready().unwrap().changes.clone());
+    assert_eq!(changes.len(), 2, "saving refreshes the panel");
+    git.update(cx, |g, cx| g.stage(changes, true, cx));
+    cx.run_until_parked();
+    cx.simulate_input("y");
+    click("change-0", MouseButton::Left, Modifiers::default(), 1, cx);
+    assert!(diff(cx).is_some());
+    // F5 shows the hidden query instead of running it.
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    assert!(diff(cx).is_none());
+    assert!(active(&w, cx).read_with(cx, |t, _| !t.is_running()));
+    git.update_in(cx, |g, window, cx| {
+        g.message.update(cx, |m, cx| m.set_value("second", window, cx));
+        g.request_commit(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(repo.states().len(), 2);
+    cx.simulate_keystrokes("tab");
+    press_enter(cx);
+    cx.run_until_parked();
+    assert_eq!(repo.states(), []);
+}
+
+#[gpui::test]
+fn bookmarks_navigate_follow_edits_and_survive_closing(cx: &mut TestAppContext) {
+    let file = std::env::temp_dir().join(format!("gsql-bookmarks-{}.sql", std::process::id()));
+    std::fs::write(&file, "a\nb\nc\nd\ne").unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut vcx) = open(&store, cx);
+    let line = |w: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        active(w, cx).read_with(cx, |t, cx| t.editor.read(cx).cursor_position().line)
+    };
+    let rows = |w: &Entity<Workspace>, cx: &mut VisualTestContext| active(w, cx).read_with(cx, |t, _| t.bookmarks.rows());
+
+    w.update_in(&mut vcx, |w, window, cx| w.open_path(file.clone(), window, cx));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("ctrl-home down ctrl-f2 down down ctrl-f2 f2");
+    assert_eq!(line(&w, &mut vcx), 1, "F2 wraps to the first bookmark");
+    vcx.simulate_keystrokes("shift-f2");
+    assert_eq!(line(&w, &mut vcx), 3, "Shift+F2 wraps to the last one");
+    vcx.simulate_keystrokes("ctrl-home enter");
+    assert_eq!(rows(&w, &mut vcx), [2, 4]);
+    vcx.simulate_keystrokes("ctrl-z");
+    assert_eq!(rows(&w, &mut vcx), [1, 3]);
+    vcx.simulate_keystrokes("f2 ctrl-f2");
+    assert_eq!(rows(&w, &mut vcx), [3], "Ctrl+F2 on a bookmark removes it");
+
+    // Closing the file and opening it later.
+    vcx.simulate_keystrokes("ctrl-f4 tab");
+    press_enter(&mut vcx);
+    assert_eq!(active(&w, &mut vcx).read_with(&vcx, |t, _| t.path.clone()), None, "the file is closed");
+    w.update_in(&mut vcx, |w, window, cx| w.open_path(file.clone(), window, cx));
+    vcx.run_until_parked();
+    assert_eq!(rows(&w, &mut vcx), [3]);
+
+    // An unsaved query, after restarting the program.
+    vcx.simulate_keystrokes("ctrl-n x enter y ctrl-f2");
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    drop(w);
+    let (w, mut vcx) = open(&store, cx);
+    assert_eq!(rows(&w, &mut vcx), [1]);
+    std::fs::remove_file(&file).unwrap();
+}
+
+fn click(selector: &'static str, button: MouseButton, modifiers: Modifiers, count: usize, cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    let position = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not visible")).center();
+    for click_count in 1..=count {
+        cx.simulate_event(MouseDownEvent { position, button, modifiers, click_count, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { position, button, modifiers, click_count });
+    }
+    cx.run_until_parked();
+}
+
+/// Buttons react when the key is released, which `simulate_keystrokes` leaves out.
+fn press_enter(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn history_click_previews_and_double_click_keeps(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    for sql in ["select 'old'", "select 'new'"] {
+        let entry = crate::store::HistoryEntry {
+            id: 0,
+            executed_at: 0,
+            server: String::new(),
+            database: String::new(),
+            sql: sql.into(),
+            duration_ms: 0,
+            rows: 0,
+            outcome: "ok".into(),
+        };
+        store.add_history(&entry).unwrap();
+    }
+    let (w, mut cx) = open(&store, cx);
+    let titles = |cx: &mut VisualTestContext| {
+        w.read_with(cx, |w, cx| w.tabs.iter().map(|t| t.read(cx).title.to_string()).collect::<Vec<_>>())
+    };
+    let none = Modifiers::default();
+    cx.simulate_keystrokes("ctrl-alt-h");
+    click("history-0", MouseButton::Left, none, 1, &mut cx);
+    assert_eq!(text(&w, &mut cx), "select 'new'");
+    click("history-1", MouseButton::Left, none, 1, &mut cx);
+    assert_eq!(text(&w, &mut cx), "select 'old'");
+    assert_eq!(titles(&mut cx), ["Query 1", "History"], "single clicks share one tab");
+
+    click("history-0", MouseButton::Left, none, 2, &mut cx);
+    assert_eq!(titles(&mut cx), ["Query 1", "Query 2"], "a double-click keeps it");
+    click("history-1", MouseButton::Left, none, 1, &mut cx);
+    assert_eq!(titles(&mut cx), ["Query 1", "Query 2", "History"]);
+
+    // Typing makes it the user's own, so the next click must not overwrite it.
+    cx.simulate_input("-- mine");
+    click("history-0", MouseButton::Left, none, 1, &mut cx);
+    assert_eq!(titles(&mut cx), ["Query 1", "Query 2", "Query 3", "History"]);
+
+    click("tab-1", MouseButton::Middle, none, 1, &mut cx);
+    assert_eq!(titles(&mut cx), ["Query 1", "Query 3", "History"]);
+}
+
+#[gpui::test]
+fn connect_dialog_follows_the_engine_and_reports_what_is_missing(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (_w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let form = cx.update(|window, cx| cx.new(|cx| ConnectForm::new(SavedConnection::default(), window, cx)));
+    let values = |cx: &mut VisualTestContext| form.read_with(cx, |f, cx| f.values(cx));
+    form.update_in(cx, |f, window, cx| f.set_engine(Engine::Postgres, window, cx));
+    assert_eq!(values(cx), (Engine::Postgres, "localhost".into(), "postgres".into()));
+    form.update_in(cx, |f, window, cx| f.set_engine(Engine::Oracle, window, cx));
+    assert_eq!(values(cx), (Engine::Oracle, "".into(), "".into()), "Oracle has no usual service or user");
+    form.update_in(cx, |f, window, cx| f.set_engine(Engine::MySql, window, cx));
+    assert_eq!(values(cx), (Engine::MySql, "localhost".into(), "root".into()));
+
+    // Port 1 never has a server.
+    form.update_in(cx, |f, window, cx| f.set_server("127.0.0.1:1", window, cx));
+    wait(cx, "the check", |cx| form.read_with(cx, |f, _| f.missing().is_some()));
+    let url = form.read_with(cx, |f, _| f.missing().unwrap().url);
+    assert!(url.starts_with("https://dev.mysql.com/"), "{url}");
+
+    form.update_in(cx, |f, window, cx| f.set_engine(Engine::SqlServer, window, cx));
+    assert_eq!(values(cx).2, "", "root is not a SQL Server login");
+    assert!(form.read_with(cx, |f, _| f.missing().is_none()));
+}
+
+#[gpui::test]
+fn connect_dialog_tests_the_connection(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (_w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let form = cx.update(|window, cx| cx.new(|cx| ConnectForm::new(SavedConnection::default(), window, cx)));
+    let outcome = |cx: &mut VisualTestContext| form.read_with(cx, |f, cx| f.test_outcome(cx));
+    form.update_in(cx, |f, window, cx| {
+        f.set_server("", window, cx);
+        f.test_connection(cx);
+    });
+    assert_eq!(outcome(cx), None, "nothing to test without a server");
+
+    form.update_in(cx, |f, window, cx| {
+        f.set_server(r"(localdb)\MSSQLLocalDB", window, cx);
+        f.test_connection(cx);
+    });
+    wait(cx, "the test", |cx| outcome(cx).is_some());
+    let text = outcome(cx).unwrap().unwrap();
+    assert!(text.starts_with("Connected to SQL Server ") && text.contains("database master"), "{text}");
+
+    form.update_in(cx, |f, window, cx| f.set_database("gsql_no_such_db", window, cx));
+    assert_eq!(outcome(cx), None, "the outcome was for another database");
+    form.update_in(cx, |f, _, cx| f.test_connection(cx));
+    wait(cx, "the failing test", |cx| outcome(cx).is_some());
+    assert!(outcome(cx).unwrap().unwrap_err().contains("gsql_no_such_db"));
+    assert_eq!(store.connections().unwrap().len(), 0, "a test saves nothing");
+}
+
+#[gpui::test]
+fn a_failed_connect_keeps_the_dialog_and_an_edit_keeps_the_connection(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let shown = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+    let labels = |cx: &mut VisualTestContext| w.read_with(cx, |w, cx| w.explorer.read(cx).labels());
+
+    let form = w.update_in(cx, |w, window, cx| w.open_connect(None, window, cx));
+    cx.run_until_parked();
+    form.update_in(cx, |f, window, cx| {
+        f.set_name("Local", window, cx);
+        f.set_server(r"(localdb)\MSSQLLocalDB", window, cx);
+        f.set_database("gsql_no_such_db", window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    assert!(form.read_with(cx, |f, cx| f.is_connecting(cx)), "Enter connects and the button shows it");
+    wait(cx, "the failure", |cx| form.read_with(cx, |f, cx| f.test_outcome(cx).is_some()));
+    assert!(shown(cx), "the form stays for another try");
+    assert_eq!(store.connections().unwrap().len(), 0);
+
+    form.update_in(cx, |f, window, cx| {
+        f.set_database("", window, cx);
+        f.connect(cx);
+    });
+    wait(cx, "the connection", |cx| !shown(cx));
+    let tab = active(&w, cx);
+    assert!(tab.read_with(cx, |t, _| t.link == Link::Online));
+    let first = store.connections().unwrap().remove(0);
+    assert_eq!((first.name.as_str(), tab.read_with(cx, |t, _| t.connection_id)), ("Local", Some(first.id)));
+    assert_eq!(labels(cx), ["Local"]);
+
+    let form = w.update_in(cx, |w, window, cx| w.open_connect(Some(first.clone()), window, cx));
+    cx.run_until_parked();
+    form.update_in(cx, |f, window, cx| {
+        f.set_name("Renamed", window, cx);
+        f.set_database("msdb", window, cx);
+        f.save(cx);
+    });
+    cx.run_until_parked();
+    assert!(!shown(cx));
+    let edited = SavedConnection { name: "Renamed".into(), database: "msdb".into(), ..first };
+    assert_eq!(store.connections().unwrap(), [edited.clone()]);
+    assert_eq!(labels(cx), ["Renamed"]);
+    assert!(tab.read_with(cx, |t, _| t.link == Link::Online), "saving does not touch open sessions");
+
+    // Two entries for the same database would be the same connection.
+    let other = SavedConnection { id: 0, name: "Other".into(), database: "master".into(), ..edited.clone() };
+    let id = store.save_connection(&other, 0).unwrap();
+    w.update(cx, |w, cx| w.set_connections(store.connections().unwrap(), cx));
+    let form = w.update_in(cx, |w, window, cx| w.open_connect(Some(SavedConnection { id, ..other }), window, cx));
+    form.update_in(cx, |f, window, cx| {
+        f.set_database("msdb", window, cx);
+        f.save(cx);
+    });
+    cx.run_until_parked();
+    assert!(shown(cx), "refused with a reason");
+    assert_eq!(store.connections().unwrap().len(), 2);
+}
+
+#[gpui::test]
+fn the_keyboard_walks_through_the_trees(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("gsql-keys-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub").join("a.sql"), "select 'a'").unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_setting(super::FOLDER, &root.to_string_lossy()).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    let tree = w.read_with(cx, |w, _| w.file_tree.clone());
+    cx.simulate_keystrokes("ctrl-alt-f down right");
+    cx.run_until_parked();
+    assert_eq!(tree.read_with(cx, |t, _| t.names()), ["sub", "a.sql"]);
+    cx.simulate_keystrokes("left");
+    assert_eq!(tree.read_with(cx, |t, _| t.names()), ["sub"]);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("x");
+    assert_eq!(text(&w, cx), "x", "Escape returns to the editor");
+    cx.simulate_keystrokes("backspace ctrl-alt-f right");
+    // The folder has to be read before Right can go into it.
+    cx.run_until_parked();
+    cx.simulate_keystrokes("right enter");
+    cx.run_until_parked();
+    assert_eq!(text(&w, cx), "select 'a'");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    cx.executor().allow_parking();
+    connect(&w, cx);
+    let explorer = w.read_with(cx, |w, _| w.explorer.clone());
+    let labels = |cx: &mut VisualTestContext| explorer.read_with(cx, |e, _| e.labels());
+    cx.simulate_keystrokes("f8 down right");
+    wait(cx, "databases", |cx| labels(cx).iter().any(|l| l == "master"));
+    cx.simulate_keystrokes("right");
+    assert_ne!(explorer.read_with(cx, |e, _| e.selected_label()), Some(labels(cx)[0].clone()));
+    cx.simulate_keystrokes("end home left");
+    assert_eq!(labels(cx).len(), 1);
+}
+
+#[gpui::test]
+fn the_bar_switches_connection_and_database(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let saved = |name: &str, database: &str| SavedConnection {
+        id: 0,
+        name: name.into(),
+        engine: Engine::SqlServer,
+        server: r"(localdb)\MSSQLLocalDB".into(),
+        database: database.into(),
+        user: String::new(),
+        encrypt: true,
+        trust_cert: false,
+    };
+    let first = store.save_connection(&saved("First", "master"), 1).unwrap();
+    let second = store.save_connection(&saved("Second", "msdb"), 2).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let finished = |cx: &mut VisualTestContext| {
+        let tab = active(&w, cx);
+        wait(cx, "query", |cx| tab.read_with(cx, |t, _| !t.is_running() && t.elapsed.is_some()));
+        tab
+    };
+    let list = |cx: &mut VisualTestContext| w.read_with(cx, |w, _| w.target.connection.clone());
+    let shown = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        w.read_with(cx, |w, cx| {
+            let database = w.target.database.read(cx).selected_value().cloned();
+            (w.target.connection.read(cx).selected_value().copied(), database)
+        })
+    };
+
+    // F5 without a connection opens the list, not the dialog, and runs after the choice.
+    cx.simulate_input("select db_name()");
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    cx.simulate_input("Second");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    let tab = finished(cx);
+    assert_eq!(cell(&tab, 0, cx).as_deref(), Some("msdb"));
+    assert_eq!(shown(cx), (Some(second), Some("msdb".into())));
+
+    // The mouse opens a list too.
+    wait(cx, "database names", |cx| w.read_with(cx, |w, _| w.target.has_databases()));
+    click("target-database", MouseButton::Left, Modifiers::default(), 1, cx);
+    cx.run_until_parked();
+    cx.simulate_input("tempdb");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    wait(cx, "a click and a name", |cx| tab.read_with(cx, |t, _| t.database == "tempdb"));
+    w.update_in(cx, |w, window, cx| w.pick_database("msdb".into(), window, cx));
+    wait(cx, "msdb", |cx| tab.read_with(cx, |t, _| t.database == "msdb"));
+
+    // A click in the tree opens a row and gives the tree the keyboard.
+    let explorer = w.read_with(cx, |w, _| w.explorer.clone());
+    click("explorer-0", MouseButton::Left, Modifiers::default(), 1, cx);
+    wait(cx, "databases", |cx| explorer.read_with(cx, |e, _| e.labels().iter().any(|l| l == "master")));
+    cx.simulate_keystrokes("left");
+    assert_eq!(explorer.read_with(cx, |e, _| e.labels().len()), 2, "Left closes what the click opened");
+    cx.simulate_keystrokes("escape");
+
+    // Another database keeps the session, so temp tables survive.
+    w.update_in(cx, |w, window, cx| w.pick_database("tempdb".into(), window, cx));
+    wait(cx, "tempdb", |cx| tab.read_with(cx, |t, _| t.database == "tempdb"));
+    assert!(tab.read_with(cx, |t, _| t.link == Link::Online));
+    let tab = run(&w, "f5", cx);
+    assert_eq!(cell(&tab, 0, cx).as_deref(), Some("tempdb"));
+    assert_eq!(shown(cx).1.as_deref(), Some("tempdb"));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(store.load_tabs().unwrap()[0].database, "tempdb", "kept for the next start");
+    assert_eq!(store.search_history("", 10).unwrap().len(), 2, "the switch itself is not in the history");
+
+    // An open transaction is not thrown away without asking.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("begin tran");
+    run(&w, "f5", cx);
+    list(cx).update(cx, |_, cx| cx.emit(gpui_component::select::SelectEvent::Confirm(Some(first))));
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(tab.read_with(cx, |t, _| t.transaction && t.connection_id == Some(second)));
+    cx.simulate_keystrokes("tab");
+    press_enter(cx);
+    wait(cx, "the other connection", |cx| {
+        tab.read_with(cx, |t, _| t.link == Link::Online && t.connection_id == Some(first) && !t.transaction)
+    });
+    assert_eq!(shown(cx), (Some(first), Some("master".into())));
+}
+
+/// Needs `GSQL_TEST_MYSQL` and `GSQL_TEST_MYSQL_PASSWORD`. Oracle takes the same path: a schema is a database there.
+#[gpui::test]
+#[ignore]
+fn schemas_switch_and_complete_across(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let options = ConnectOptions {
+        engine: Engine::MySql,
+        server: std::env::var("GSQL_TEST_MYSQL").expect("GSQL_TEST_MYSQL"),
+        database: String::new(),
+        auth: Auth::Sql { user: "root".into(), password: std::env::var("GSQL_TEST_MYSQL_PASSWORD").unwrap_or_default() },
+        encrypt: true,
+        trust_cert: false,
+    };
+    let tab = active(&w, cx);
+    tab.update_in(cx, |t, window, cx| t.connect(options, window, cx));
+    wait(cx, "connection", |cx| tab.read_with(cx, |t, _| t.link == Link::Online));
+    let replace = |sql: &str, cx: &mut VisualTestContext| {
+        tab.update_in(cx, |t, window, cx| {
+            t.focus_editor(window, cx);
+            let text = sql.to_string();
+            t.editor.update(cx, |e, cx| e.set_value(text, window, cx))
+        });
+    };
+    let (a, b) = (format!("gsql_test_ui_a{}", std::process::id()), format!("gsql_test_ui_b{}", std::process::id()));
+    replace(
+        &format!("CREATE DATABASE {a}; CREATE DATABASE {b}; CREATE TABLE {a}.pet (nick int); CREATE TABLE {b}.owner (surname int);"),
+        cx,
+    );
+    run(&w, "f5", cx);
+    let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tab.update_in(cx, |t, window, cx| t.switch_database(&a, window, cx));
+        wait(cx, "the schema", |cx| tab.read_with(cx, |t, _| t.database == a));
+        let items = |cx: &mut VisualTestContext| {
+            tab.read_with(cx, |t, cx| {
+                let menu = t.editor.read(cx).completion_menu_state();
+                menu.items.iter().filter(|_| menu.open).map(|i| i.label.clone()).collect::<Vec<_>>()
+            })
+        };
+        let suggests = |sql: &str, name: &str, cx: &mut VisualTestContext| {
+            replace("", cx);
+            cx.simulate_input(sql);
+            // Names that are still loading are left out of the first list.
+            wait(cx, name, |cx| {
+                cx.simulate_keystrokes("ctrl-space");
+                items(cx).iter().any(|i| i == name)
+            });
+            let found = items(cx);
+            cx.simulate_keystrokes("escape");
+            found
+        };
+        let own = suggests("select * from ", "pet", cx);
+        assert!(own.contains(&b) && !own.contains(&"owner".to_string()), "{own:?}");
+        suggests(&format!("select * from {b}."), "owner", cx);
+        let columns = suggests(&format!("select * from {b}.owner o where o."), "surname", cx);
+        assert!(!columns.contains(&"nick".to_string()), "{columns:?}");
+    }));
+    replace(&format!("DROP DATABASE {a}; DROP DATABASE {b};"), cx);
+    run(&w, "f5", cx);
+    let left = tab.read_with(cx, |t, _| t.messages.iter().map(|m| m.1.to_string()).collect::<Vec<_>>().join("\n"));
+    if let Err(panic) = check {
+        eprintln!("cleanup: {left}");
+        std::panic::resume_unwind(panic);
+    }
+}

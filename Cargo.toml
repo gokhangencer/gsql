@@ -1,0 +1,51 @@
+[package]
+name = "gsql"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "windows-manifest"] }
+gpui-component = { version = "=1.1.0", features = ["tree-sitter", "tree-sitter-sql"] }
+gpui-base = "1.1.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui-kit-assets = "=1.1.0"
+similar = "2.7"
+rust_xlsxwriter = { version = "0.107", features = ["constant_memory"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Patched copy, see vendor/README.md.
+tiberius = { path = "vendor/tiberius", default-features = false, features = ["tds73", "winauth", "native-tls", "sql-browser-tokio"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+anyhow = "1"
+encoding_rs = "0.8"
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+serde_json = "1"
+lsp-types = { version = "0.97", features = ["proposed"] }
+postgres-protocol = "0.6.13"
+fallible-iterator = "0.2"
+bytes = "1.12.2"
+tokio-native-tls = "0.3.1"
+native-tls = "0.2.18"
+oracle = "0.6.3"
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal", "native-tls-tls"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[workspace]
+exclude = ["vendor/tiberius"]
+
+# Optimize dependencies in dev builds so the UI stays smooth while our own code compiles fast.
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
