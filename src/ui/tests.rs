@@ -694,7 +694,7 @@ fn connect_dialog_follows_the_engine_and_reports_what_is_missing(cx: &mut TestAp
     let (_w, mut cx) = open(&store, cx);
     let cx = &mut cx;
     cx.executor().allow_parking();
-    let form = cx.update(|window, cx| cx.new(|cx| ConnectForm::new(SavedConnection::default(), window, cx)));
+    let form = cx.update(|window, cx| cx.new(|cx| ConnectForm::new(SavedConnection::default(), &[], window, cx)));
     let values = |cx: &mut VisualTestContext| form.read_with(cx, |f, cx| f.values(cx));
     form.update_in(cx, |f, window, cx| f.set_engine(Engine::Postgres, window, cx));
     assert_eq!(values(cx), (Engine::Postgres, "localhost".into(), "postgres".into()));
@@ -720,7 +720,7 @@ fn connect_dialog_tests_the_connection(cx: &mut TestAppContext) {
     let (_w, mut cx) = open(&store, cx);
     let cx = &mut cx;
     cx.executor().allow_parking();
-    let form = cx.update(|window, cx| cx.new(|cx| ConnectForm::new(SavedConnection::default(), window, cx)));
+    let form = cx.update(|window, cx| cx.new(|cx| ConnectForm::new(SavedConnection::default(), &[], window, cx)));
     let outcome = |cx: &mut VisualTestContext| form.read_with(cx, |f, cx| f.test_outcome(cx));
     form.update_in(cx, |f, window, cx| {
         f.set_server("", window, cx);
@@ -1127,17 +1127,23 @@ fn a_connection_has_a_color_and_tabs_say_where_they_are(cx: &mut TestAppContext)
         user: "gsql_no_such_user".into(),
         ..Default::default()
     };
+    // The form looks for missing software on another thread.
+    cx.executor().allow_parking();
     let id = store.save_connection(&saved, 1).unwrap();
+    store.save_connection(&SavedConnection { name: "Test".into(), server: "other.invalid".into(), color: 2, ..saved.clone() }, 0).unwrap();
     store.save_tabs(&[crate::store::SavedTab { title: "Query 1".into(), connection: Some(id), ..Default::default() }]).unwrap();
     let (w, mut cx) = open(&store, cx);
     let cx = &mut cx;
     let form = w.update_in(cx, |w, window, cx| w.open_connect(Some(SavedConnection { id, ..saved.clone() }), window, cx));
-    form.update(cx, |f, cx| {
-        f.set_color(1);
-        f.save(cx);
-    });
     cx.run_until_parked();
-    assert_eq!(store.connections().unwrap()[0].color, 1);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    click("color-1", MouseButton::Left, Modifiers::default(), 1, cx);
+    // Belongs to the other connection.
+    click("color-2", MouseButton::Left, Modifiers::default(), 1, cx);
+    form.update(cx, |f, cx| f.save(cx));
+    cx.run_until_parked();
+    let colors: Vec<_> = store.connections().unwrap().into_iter().map(|c| (c.name, c.color)).collect();
+    assert_eq!(colors, [("Prod".to_string(), 1), ("Test".to_string(), 2)]);
     let tab = active(&w, cx);
     let lines = w.read_with(cx, |w, cx| w.describe_tab(tab.read(cx)));
     let text: Vec<String> = lines.into_iter().map(|(label, value)| format!("{label}: {value}")).collect();

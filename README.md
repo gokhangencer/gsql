@@ -13,7 +13,7 @@ One file, no installation. Windows only for now.
 
 **Connections**
 - SQL Server (Windows or SQL login, named instances, LocalDB, shared memory), PostgreSQL, MySQL, MariaDB and Oracle
-- A color for each connection, shown on its tabs, in the bar above the editor and in the explorer, so that production
+- A color of its own for each connection, shown on its tabs, in the bar above the editor and in the explorer, so that production
   does not look like test
 - Tabs with the logo of their engine; pointing at one shows the server, database and user
 - Named connections that can be edited, "Test connection", and download links when a client or server is missing

@@ -44,6 +44,8 @@ pub struct ConnectForm {
     remember: bool,
     /// See `palette::TAGS`; 0 for none.
     color: u8,
+    /// Colors of the other connections, and their names.
+    taken: Vec<(u8, String)>,
     error: Option<SharedString>,
     /// Something this connection needs that is not on this computer.
     missing: Option<Missing>,
@@ -97,7 +99,12 @@ pub fn saved_options(saved: &SavedConnection) -> Option<ConnectOptions> {
 }
 
 impl ConnectForm {
-    pub fn new(initial: SavedConnection, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial: SavedConnection,
+        others: &[SavedConnection],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut input = |placeholder: &'static str, value: String, masked: bool| {
             cx.new(|cx| {
                 InputState::new(window, cx).placeholder(placeholder).masked(masked).default_value(value)
@@ -122,13 +129,18 @@ impl ConnectForm {
         })];
         // Typing hides the outcome of a test.
         subscriptions.extend([&database, &user, &password].map(|input| cx.observe(input, |_, _, cx| cx.notify())));
+        let others = others.iter().filter(|c| c.id != initial.id && c.color != 0);
+        let taken: Vec<_> = others.map(|c| (c.color, c.title().to_string())).collect();
+        // A copy leaves the color to the original.
+        let copied = initial.id == 0 && taken.iter().any(|(color, _)| *color == initial.color);
         let mut this = Self {
             engine: initial.engine,
             windows_auth: initial.user.is_empty(),
             encrypt: initial.encrypt,
             trust_cert: initial.trust_cert,
             remember,
-            color: initial.color,
+            color: if copied { 0 } else { initial.color },
+            taken,
             initial,
             name,
             error: None,
@@ -373,25 +385,40 @@ impl ConnectForm {
     }
 
     fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let names = std::iter::once("No color").chain(palette::TAGS.iter().map(|tag| tag.0));
+        let offered = palette::offered_tags(|color| self.taken.iter().any(|(taken, _)| *taken == color));
+        // Its own color stays in sight when others have become free.
+        let offered = offered.max(self.color.into());
+        let names = std::iter::once("No color").chain(palette::TAGS.iter().take(offered).map(|tag| tag.0));
         let swatches = names.enumerate().map(|(ix, name)| {
             let color = palette::tag(ix as u8, cx);
             let border = color.unwrap_or(cx.theme().muted_foreground);
+            let selected = self.color == ix as u8;
+            let user = self.taken.iter().find(|(color, _)| usize::from(*color) == ix).map(|(_, name)| name);
+            let free = user.is_none();
+            let ring = if selected { cx.theme().foreground } else { cx.theme().transparent };
             Button::new(("color", ix))
                 .ghost()
                 .small()
-                .tooltip(name)
-                .selected(self.color == ix as u8)
-                .child(div().size(px(14.)).rounded_full().border_1().border_color(border).when_some(color, |d, c| d.bg(c)))
+                .tooltip(user.map_or(name.to_string(), |user| format!("{name}, used by {user}")))
+                .selected(selected)
+                .when(!free && !selected, |button| button.opacity(0.25))
+                .debug_selector(move || format!("color-{ix}"))
+                .child(
+                    div().p(px(2.)).rounded_full().border_2().border_color(ring).child(
+                        div().size(px(14.)).rounded_full().border_1().border_color(border).when_some(color, |d, c| d.bg(c)),
+                    ),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.color = ix as u8;
-                    cx.notify();
+                    if free {
+                        this.color = ix as u8;
+                        cx.notify();
+                    }
                 }))
         });
         v_flex()
             .gap_1()
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Color of its tabs"))
-            .child(h_flex().gap_1().children(swatches.collect::<Vec<_>>()))
+            .child(h_flex().flex_wrap().gap_1().children(swatches.collect::<Vec<_>>()))
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -572,10 +599,6 @@ impl ConnectForm {
 
     pub fn set_name(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.name.update(cx, |input, cx| input.set_value(name.to_string(), window, cx));
-    }
-
-    pub fn set_color(&mut self, color: u8) {
-        self.color = color;
     }
 
     pub fn is_connecting(&self, cx: &App) -> bool {

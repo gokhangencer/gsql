@@ -687,7 +687,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<ConnectForm> {
         let initial = initial.unwrap_or(SavedConnection { encrypt: true, ..Default::default() });
-        let form = cx.new(|cx| ConnectForm::new(initial, window, cx));
+        let form = cx.new(|cx| ConnectForm::new(initial, &self.connections, window, cx));
         self.subscriptions.push(cx.subscribe_in(&form, window, Self::on_connect_request));
         connect::open_dialog(form.clone(), window, cx);
         form
