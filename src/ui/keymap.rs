@@ -12,6 +12,7 @@ actions!(
         CopyCell, EditKeymap, ToggleTheme,
         ShowExplorer, ShowFiles, ShowSuggestions, RefreshMetadata,
         ToggleBookmark, NextBookmark, PrevBookmark,
+        CopyWithHeaders, SelectAllCells, ExtendUp, ExtendDown, ExtendLeft, ExtendRight,
         EditCell, SaveChanges, AddRow, DeleteRow, NextCell, PrevCell,
         ShowGit, CommitChanges
     ]
@@ -21,6 +22,8 @@ pub const CONTEXT: &str = "GSql";
 const RESULTS: &str = "Results";
 /// A cell that is being edited.
 const CELL: &str = "Results > Input";
+/// As deep as the table, whose own keys would win otherwise.
+const GRID: &str = "Results > DataTable";
 const EDITOR: &str = "GSql > Input";
 /// The first part is as deep as the text field, whose own keys would win otherwise.
 const GIT: &str = "GitPanel > Input || GitPanel";
@@ -54,6 +57,12 @@ const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("UpperCase", EDITOR, &["ctrl-shift-u"]),
     ("LowerCase", EDITOR, &["ctrl-shift-l"]),
     ("CopyCell", RESULTS, &["ctrl-c"]),
+    ("CopyWithHeaders", RESULTS, &["ctrl-shift-c"]),
+    ("SelectAllCells", GRID, &["ctrl-a"]),
+    ("ExtendUp", GRID, &["shift-up"]),
+    ("ExtendDown", GRID, &["shift-down"]),
+    ("ExtendLeft", GRID, &["shift-left"]),
+    ("ExtendRight", GRID, &["shift-right"]),
     ("EditCell", RESULTS, &["f2", "enter"]),
     ("AddRow", RESULTS, &["insert"]),
     ("DeleteRow", RESULTS, &["delete"]),

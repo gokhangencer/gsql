@@ -22,6 +22,7 @@ use super::{
     catalog::{Load, ServerCatalog},
     connect::saved_options,
     engine_icon::engine_icon,
+    palette,
     tree::{self, RowState, Step},
 };
 use crate::{
@@ -458,6 +459,10 @@ impl Explorer {
 
     fn render_row(&self, ix: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
+        let color = match row.node {
+            Node::Server(id) => self.connection(id).and_then(|c| palette::tag(c.color, cx)),
+            _ => None,
+        };
         let theme = cx.theme();
         let (muted, hover) = (theme.muted_foreground, theme.list_hover);
         let highlight = if focused { theme.selection } else { hover };
@@ -478,6 +483,8 @@ impl Explorer {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.click(clicked.clone(), event.click_count() == 2, cx)
             }))
+            .relative()
+            .children(color.map(|color| div().absolute().left_0().top_1().bottom_1().w(px(3.)).rounded_full().bg(color)))
             .child(div().w(px(14.)).flex_shrink_0().text_color(muted).when(row.expandable, |d| d.child(chevron)))
             .children(row.icon.map(|icon| {
                 let slot = div().flex_shrink_0().text_color(muted);

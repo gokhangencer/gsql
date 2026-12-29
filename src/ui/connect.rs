@@ -7,7 +7,7 @@ use std::{
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -16,7 +16,7 @@ use gpui_component::{
     v_flex,
 };
 
-use super::engine_icon::engine_icon;
+use super::{engine_icon::engine_icon, palette};
 use crate::{
     db::{
         self, Auth, ConnectOptions, Engine, Event, Opened,
@@ -42,6 +42,8 @@ pub struct ConnectForm {
     encrypt: bool,
     trust_cert: bool,
     remember: bool,
+    /// See `palette::TAGS`; 0 for none.
+    color: u8,
     error: Option<SharedString>,
     /// Something this connection needs that is not on this computer.
     missing: Option<Missing>,
@@ -126,6 +128,7 @@ impl ConnectForm {
             encrypt: initial.encrypt,
             trust_cert: initial.trust_cert,
             remember,
+            color: initial.color,
             initial,
             name,
             error: None,
@@ -268,10 +271,16 @@ impl ConnectForm {
             user: options.user().to_string(),
             encrypt: options.encrypt,
             trust_cert: options.trust_cert,
+            color: self.color,
         };
-        // A new connection that started as a copy should not get the name of the original.
-        if connection.id == 0 && connection.name == self.initial.name && !connection.same_target(&self.initial) {
-            connection.name.clear();
+        // A new connection that started as a copy should not get the name and color of the original.
+        if connection.id == 0 && !connection.same_target(&self.initial) {
+            if connection.name == self.initial.name {
+                connection.name.clear();
+            }
+            if connection.color == self.initial.color {
+                connection.color = 0;
+            }
         }
         connection
     }
@@ -361,6 +370,28 @@ impl ConnectForm {
 
     fn running(&self, cx: &App) -> Option<Purpose> {
         self.current_attempt(cx).filter(|attempt| attempt.outcome.is_none()).map(|attempt| attempt.purpose)
+    }
+
+    fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let names = std::iter::once("No color").chain(palette::TAGS.iter().map(|tag| tag.0));
+        let swatches = names.enumerate().map(|(ix, name)| {
+            let color = palette::tag(ix as u8, cx);
+            let border = color.unwrap_or(cx.theme().muted_foreground);
+            Button::new(("color", ix))
+                .ghost()
+                .small()
+                .tooltip(name)
+                .selected(self.color == ix as u8)
+                .child(div().size(px(14.)).rounded_full().border_1().border_color(border).when_some(color, |d, c| d.bg(c)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.color = ix as u8;
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Color of its tabs"))
+            .child(h_flex().gap_1().children(swatches.collect::<Vec<_>>()))
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -467,6 +498,7 @@ impl Render for ConnectForm {
                     .on_click(cx.listener(|this, ix: &usize, window, cx| this.set_engine(Engine::ALL[*ix], window, cx))),
             )
             .child(field("Name", Input::new(&self.name)))
+            .child(self.render_colors(cx))
             .child(field("Server", Input::new(&self.server)))
             .children(self.missing.clone().map(|missing| self.render_missing(missing, cx)))
             .child(field(if self.engine == Engine::Oracle { "Schema" } else { "Database" }, Input::new(&self.database)))
@@ -540,6 +572,10 @@ impl ConnectForm {
 
     pub fn set_name(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.name.update(cx, |input, cx| input.set_value(name.to_string(), window, cx));
+    }
+
+    pub fn set_color(&mut self, color: u8) {
+        self.color = color;
     }
 
     pub fn is_connecting(&self, cx: &App) -> bool {

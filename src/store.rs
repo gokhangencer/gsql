@@ -50,6 +50,8 @@ pub struct SavedConnection {
     pub user: String,
     pub encrypt: bool,
     pub trust_cert: bool,
+    /// One of the colors of the user interface, or 0.
+    pub color: u8,
 }
 
 impl SavedConnection {
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS connections (
     trust_cert INTEGER NOT NULL,
     last_used INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL DEFAULT '',
+    color INTEGER NOT NULL DEFAULT 0,
     UNIQUE (engine, server, database, user)
 );
 -- Outlives the tab, so a file opened again later has its bookmarks.
@@ -152,6 +155,9 @@ impl Store {
         }
         if db.prepare("SELECT name FROM connections").is_err() {
             db.execute_batch("ALTER TABLE connections ADD COLUMN name TEXT NOT NULL DEFAULT ''")?;
+        }
+        if db.prepare("SELECT color FROM connections").is_err() {
+            db.execute_batch("ALTER TABLE connections ADD COLUMN color INTEGER NOT NULL DEFAULT 0")?;
         }
         Ok(Self(Mutex::new(db)))
     }
@@ -264,14 +270,14 @@ impl Store {
     }
 
     /// Updates a connection that has an id. Without one, inserts or updates by engine, server, database and user,
-    /// where an empty name keeps the old one. Returns the connection id.
+    /// where no name and no color keep the old ones. Returns the connection id.
     pub fn save_connection(&self, c: &SavedConnection, used_at: i64) -> Result<i64> {
         if c.id != 0 {
             let changed = self.db().execute(
                 "UPDATE connections SET engine = ?1, server = ?2, database = ?3, user = ?4, encrypt = ?5, trust_cert = ?6,
-                    last_used = ?7, name = ?8
-                 WHERE id = ?9",
-                params![c.engine.key(), c.server, c.database, c.user, c.encrypt, c.trust_cert, used_at, c.name, c.id],
+                    last_used = ?7, name = ?8, color = ?9
+                 WHERE id = ?10",
+                params![c.engine.key(), c.server, c.database, c.user, c.encrypt, c.trust_cert, used_at, c.name, c.color, c.id],
             )?;
             // It may have been removed meanwhile; then it is saved as a new one.
             if changed > 0 {
@@ -279,13 +285,14 @@ impl Store {
             }
         }
         self.db().query_row(
-            "INSERT INTO connections (engine, server, database, user, encrypt, trust_cert, last_used, name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO connections (engine, server, database, user, encrypt, trust_cert, last_used, name, color)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (engine, server, database, user) DO UPDATE SET
                 encrypt = excluded.encrypt, trust_cert = excluded.trust_cert, last_used = excluded.last_used,
-                name = CASE excluded.name WHEN '' THEN name ELSE excluded.name END
+                name = CASE excluded.name WHEN '' THEN name ELSE excluded.name END,
+                color = CASE excluded.color WHEN 0 THEN color ELSE excluded.color END
              RETURNING id",
-            params![c.engine.key(), c.server, c.database, c.user, c.encrypt, c.trust_cert, used_at, c.name],
+            params![c.engine.key(), c.server, c.database, c.user, c.encrypt, c.trust_cert, used_at, c.name, c.color],
             |r| r.get(0),
         )
     }
@@ -294,7 +301,7 @@ impl Store {
     pub fn connections(&self) -> Result<Vec<SavedConnection>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, engine, server, database, user, encrypt, trust_cert, name FROM connections ORDER BY last_used DESC, id",
+            "SELECT id, engine, server, database, user, encrypt, trust_cert, name, color FROM connections ORDER BY last_used DESC, id",
         )?;
         stmt.query_map([], |r| {
             Ok(SavedConnection {
@@ -307,6 +314,7 @@ impl Store {
                 encrypt: r.get(5)?,
                 trust_cert: r.get(6)?,
                 name: r.get(7)?,
+                color: r.get(8)?,
             })
         })?
         .collect()
@@ -425,6 +433,7 @@ mod tests {
             user: "sa".into(),
             encrypt: true,
             trust_cert: false,
+            color: 0,
         };
         assert_eq!(store.connections().unwrap(), [old.clone()]);
         let id = store.save_connection(&SavedConnection { id: 0, engine: Engine::MySql, ..old }, 6).unwrap();
@@ -457,10 +466,10 @@ mod tests {
         let all = s.connections().unwrap();
         assert_eq!((all.len(), all[0].encrypt), (1, false));
 
-        let named = SavedConnection { id, name: "Prod".into(), server: "y".into(), ..Default::default() };
+        let named = SavedConnection { id, name: "Prod".into(), server: "y".into(), color: 1, ..Default::default() };
         assert_eq!(s.save_connection(&named, 3).unwrap(), id, "an edited connection stays the same one");
-        assert_eq!(s.save_connection(&SavedConnection { id: 0, name: String::new(), ..named.clone() }, 4).unwrap(), id);
-        assert_eq!(s.connections().unwrap(), [named], "connecting again without a name keeps the name");
+        assert_eq!(s.save_connection(&SavedConnection { id: 0, name: String::new(), color: 0, ..named.clone() }, 4).unwrap(), id);
+        assert_eq!(s.connections().unwrap(), [named], "connecting again without a name keeps name and color");
 
         assert_eq!(s.setting("theme").unwrap(), None);
         s.set_setting("theme", "dark").unwrap();

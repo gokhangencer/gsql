@@ -5,12 +5,17 @@
 A small, fast SQL client in Rust for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS.
 One file, no installation. Windows only for now.
 
-**[Download gsql.exe](https://github.com/gokhangencer/gsql/releases/latest/download/gsql.exe)** (64-bit Windows 10 version 1903 or later)
+**[Download gsql.exe](https://github.com/gokhangencer/gsql/releases/latest/download/gsql.exe)** (64-bit Windows 10 version 1903 or later) · [All releases](https://github.com/gokhangencer/gsql/releases)
+
+![GSql with a query, its result and connections in different colors](assets/screenshots/gsql.png)
 
 ## Features
 
 **Connections**
 - SQL Server (Windows or SQL login, named instances, LocalDB, shared memory), PostgreSQL, MySQL, MariaDB and Oracle
+- A color for each connection, shown on its tabs, in the bar above the editor and in the explorer, so that production
+  does not look like test
+- Tabs with the logo of their engine; pointing at one shows the server, database and user
 - Named connections that can be edited, "Test connection", and download links when a client or server is missing
 - Passwords only in Windows Credential Manager; encrypted connections by default
 - A bar above the editor that switches the connection and the database or schema of the tab
@@ -25,7 +30,9 @@ One file, no installation. Windows only for now.
 - Rows appear while the query runs; millions of rows with little memory; cancel at any time
 - Several results and messages per run, open transactions shown in the status bar
 - Cells can be edited and rows added or deleted; the statements are shown first and run in one transaction
-- Copy a cell, a row or everything, with or without headers; export to Excel and CSV
+- Select cells, rows and columns with the mouse or the keyboard and copy them, with or without headers; the status bar
+  shows their number and sum
+- Export to Excel and CSV
 
 **Nothing gets lost**
 - Tabs come back after a restart or crash, saved or not
@@ -125,7 +132,9 @@ branches, discarding changes and resolving conflicts are left to other tools.
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S | Open, save, save as |
 | Ctrl+R | Show or hide results |
 | F2, Enter or double-click on a cell | Edit it; Enter keeps the change, Escape drops it |
-| Insert / Delete in the results | Add a row / mark the row for deletion |
+| Drag, Shift or Ctrl with the mouse, Shift+arrows, Ctrl+A | Select cells; a row number or a column header selects all of it |
+| Ctrl+C / Ctrl+Shift+C in the results | Copy the selected cells / with headers |
+| Insert / Delete in the results | Add a row / mark the selected rows for deletion |
 | Tab, Shift+Tab in a cell | Next / previous cell |
 | Ctrl+S in the results | Save the changes |
 | Ctrl+K Ctrl+C / Ctrl+K Ctrl+U | Comment / uncomment lines |

@@ -1,7 +1,25 @@
 //! Color palette: calm greys with a blue accent instead of the library's pure black and white.
 
+use gpui_component::ActiveTheme as _;
 use gpui::{App, Hsla, Window, px, rgb};
 use gpui_component::{Theme, ThemeMode, scroll::{ScrollbarMode, ScrollbarThumbStyle}};
+
+/// Colors a connection can be marked with: name, on dark and on light. They are stored by position, counted from 1.
+pub const TAGS: [(&str, u32, u32); 7] = [
+    ("Red", 0xF75464, 0xDB3B4B),
+    ("Orange", 0xF08A3C, 0xD9701E),
+    ("Yellow", 0xE3BE4B, 0xC99A10),
+    ("Green", 0x5FB865, 0x3B9444),
+    ("Teal", 0x35B5B0, 0x1D8F8A),
+    ("Blue", 0x5C93FF, 0x3574F0),
+    ("Purple", 0xB07FF0, 0x8F55DB),
+];
+
+/// `None` for a connection without a color, or with one of a newer version.
+pub fn tag(color: u8, cx: &App) -> Option<Hsla> {
+    let (_, dark, light) = TAGS.get(usize::from(color).checked_sub(1)?)?;
+    Some(rgb(if cx.theme().is_dark() { *dark } else { *light }).into())
+}
 
 pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);

@@ -12,6 +12,7 @@ pub mod keymap;
 mod palette;
 mod query_tab;
 mod results;
+mod selection;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ use gpui_component::{
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
     tab::{Tab, TabBar},
+    tooltip::Tooltip,
     v_flex,
 };
 
@@ -50,6 +52,7 @@ use crate::{
 };
 use completion::CompletionSource;
 use connect::{ConnectForm, ConnectRequest, saved_options};
+use engine_icon::engine_icon;
 use explorer::{Explorer, ExplorerEvent};
 use file_tree::{FileTree, FileTreeEvent};
 use git_panel::{DiffEvent, DiffView, GitEvent, GitPanel};
@@ -405,6 +408,7 @@ impl Workspace {
             database: options.database,
             encrypt: options.encrypt,
             trust_cert: options.trust_cert,
+            color: 0,
         };
         match self.store.save_connection(&saved, unix_now()) {
             Ok(id) => tab.update(cx, |tab, _| tab.connection_id = Some(id)),
@@ -1137,13 +1141,80 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The saved connection of a tab, as far as it still exists.
+    fn connection_of(&self, tab: &QueryTab) -> Option<&SavedConnection> {
+        self.connections.iter().find(|c| Some(c.id) == tab.connection_id)
+    }
+
+    /// What tells tabs apart that look the same.
+    fn describe_tab(&self, tab: &QueryTab) -> Vec<(&'static str, String)> {
+        let mut lines = Vec::new();
+        let saved = self.connection_of(tab);
+        if let Some(name) = saved.map(|c| c.name.clone()).filter(|name| !name.is_empty()) {
+            lines.push(("Connection", name));
+        }
+        // Without a stored password, a tab does not know its server until it connects.
+        let options = tab.options.as_ref().map(|o| (o.engine, o.server.clone(), o.user().to_string()));
+        if let Some((engine, server, user)) =
+            options.or_else(|| saved.map(|c| (c.engine, c.server.clone(), c.user.clone())))
+        {
+            lines.push(("Server", format!("{server} ({})", engine.label())));
+            let database = if tab.database.is_empty() { saved.map_or("", |c| &c.database) } else { &tab.database };
+            if !database.is_empty() {
+                lines.push((if engine.schema_is_database() { "Schema" } else { "Database" }, database.to_string()));
+            }
+            lines.push(("User", if user.is_empty() { "Windows Authentication".into() } else { user }));
+        }
+        let state = match tab.link {
+            Link::Online if tab.transaction => "Connected, open transaction",
+            Link::Online => "Connected",
+            Link::Connecting => "Connecting…",
+            Link::Offline => "Not connected",
+        };
+        lines.push(("State", state.into()));
+        if let Some(path) = &tab.path {
+            lines.push(("File", path.display().to_string()));
+        }
+        lines
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         TabBar::new("query-tabs")
             .selected_index(self.active)
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let tab = tab.read(cx);
                 let mark = if tab.dirty && tab.path.is_some() { " •" } else { "" };
-                Tab::new().label(format!("{}{mark}", tab.title)).suffix(
+                let saved = self.connection_of(tab);
+                let engine = tab.options.as_ref().map(|o| o.engine).or(saved.map(|c| c.engine));
+                let color = saved.and_then(|c| palette::tag(c.color, cx));
+                let details = self.describe_tab(tab);
+                Tab::new()
+                .label(format!("{}{mark}", tab.title))
+                .when_some(engine, |t, engine| t.prefix(div().pl_2().child(engine_icon(engine).small())))
+                // A stripe along the top edge, which leaves the layout of the tab alone.
+                .when_some(color, |t, color| {
+                    t.shadow(vec![BoxShadow {
+                        color,
+                        offset: point(px(0.), px(3.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    }])
+                })
+                .tooltip(move |window, cx| {
+                    let details = details.clone();
+                    Tooltip::element(move |_, cx| {
+                        let muted = cx.theme().muted_foreground;
+                        v_flex().gap_0p5().py_1().children(details.iter().map(|(label, value)| {
+                            h_flex()
+                                .gap_2()
+                                .child(div().w(px(76.)).flex_shrink_0().text_color(muted).child(*label))
+                                .child(value.clone())
+                        }))
+                    })
+                    .build(window, cx)
+                })
+                .suffix(
                     Button::new(("close-tab", ix)).ghost().xsmall().icon(LucideIcon::X).on_click(cx.listener(
                         move |this, _, w, cx| {
                             cx.stop_propagation();
@@ -1195,6 +1266,9 @@ impl Workspace {
             bar = bar.right(format!("{:.3} s", elapsed.as_secs_f64()));
         }
         let position = tab.editor.read(cx).cursor_position();
+        if let Some(selected) = &tab.selected {
+            bar = bar.right(selected.clone());
+        }
         bar.right(format!("{} rows", tab.rows))
             .right(format!("Ln {}, Col {}", position.line + 1, position.character + 1))
     }

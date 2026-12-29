@@ -23,7 +23,7 @@ use super::{
     bookmarks::Bookmarks,
     completion::{CompletionSource, SqlCompletion},
     keymap::*,
-    results::{CellEditor, ResultGrid, copy_selected_cell},
+    results::{CellEditor, ResultGrid, copy_selection, end_drag, extend_selection, select_all},
     text_ops,
 };
 use crate::{
@@ -44,6 +44,8 @@ const LONG_VALUE: usize = 300;
 const INCOMPLETE: &str = "Run the query again to change this row.";
 /// Statements shown before saving.
 const MAX_SHOWN: usize = 200;
+/// Deleting more rows at once is a task for a statement.
+const MAX_DELETED: usize = 1_000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Link {
@@ -101,6 +103,8 @@ pub struct QueryTab {
     pub transaction: bool,
     pub elapsed: Option<Duration>,
     pub rows: usize,
+    /// How many cells are selected and what they add up to.
+    pub selected: Option<String>,
     pub show_results: bool,
     session: Option<Session>,
     run: Option<Run>,
@@ -166,6 +170,7 @@ impl QueryTab {
             transaction: false,
             elapsed: None,
             rows: 0,
+            selected: None,
             show_results: false,
             session: None,
             run: None,
@@ -325,6 +330,7 @@ impl QueryTab {
         self.messages.clear();
         self.active_result = 0;
         self.rows = 0;
+        self.selected = None;
         self.elapsed = None;
         self.show_results = true;
         if let Some(session) = &mut self.session {
@@ -380,14 +386,31 @@ impl QueryTab {
                             // The grid draws its own row numbers.
                             .row_header(false)
                             .sortable(false)
+                            // The headers do that themselves, together with the cells.
+                            .col_selectable(false)
                             .col_movable(false)
                     });
                     // The subscription ends with the grid.
-                    cx.subscribe_in(&grid, window, |this, _, event: &TableEvent, window, cx| {
-                        if let TableEvent::DoubleClickedCell(row, col @ 1..) = event {
+                    cx.subscribe_in(&grid, window, |this, grid, event: &TableEvent, window, cx| match event {
+                        TableEvent::DoubleClickedCell(row, col @ 1..) => {
                             let row = this.row_at(*row, cx);
                             this.edit_cell(row, *col - 1, window, cx);
                         }
+                        TableEvent::SelectCell(line, col @ 1..) => {
+                            grid.update(cx, |grid, _| grid.delegate_mut().selection.follow((*line, *col - 1)));
+                            this.describe_selection(cx);
+                        }
+                        // A second click on a cell. Here, rows are selected by their number instead.
+                        TableEvent::SelectRow(line) => grid.update(cx, |grid, cx| {
+                            let head = grid.delegate().selection.head();
+                            let col = head.filter(|head| head.0 == *line).map_or(0, |head| head.1);
+                            grid.set_selected_cell(*line, col + 1, cx);
+                        }),
+                        TableEvent::ClearSelection => {
+                            grid.update(cx, |grid, _| grid.delegate_mut().selection.clear());
+                            this.describe_selection(cx);
+                        }
+                        _ => {}
                     })
                     .detach();
                     self.results.push(grid);
@@ -640,6 +663,28 @@ impl QueryTab {
         match next {
             Some(col) => self.go_to(row, col, window, cx),
             None => self.focus_results(window, cx),
+        }
+    }
+
+    fn describe_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected =
+            self.results.get(self.active_result).and_then(|grid| grid.read(cx).delegate().selection_summary());
+        cx.notify();
+    }
+
+    /// Marks all rows with selected cells, or takes the marks back when each of them has one.
+    pub fn delete_selected_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(grid) = self.results.get(self.active_result) else { return };
+        let data = grid.read(cx).delegate();
+        let mut rows = data.selected_rows();
+        if rows.len() > MAX_DELETED {
+            return self.problem(format!("At most {MAX_DELETED} rows can be deleted at once."), cx);
+        }
+        if !rows.iter().all(|row| data.deleted.contains(row)) {
+            rows.retain(|row| !data.deleted.contains(row));
+        }
+        for row in rows {
+            self.delete_row(row, window, cx);
         }
     }
 
@@ -1014,6 +1059,7 @@ impl QueryTab {
         self.messages.clear();
         self.active_result = 0;
         self.rows = 0;
+        self.selected = None;
         self.elapsed = None;
         self.show_results = false;
         cx.emit(TabEvent::Changed);
@@ -1074,6 +1120,14 @@ impl QueryTab {
         let body = match self.results.get(active) {
             Some(grid) => {
                 let table = grid.clone();
+                let bounds = grid.read(cx).delegate().bounds.clone();
+                fn on<A>(
+                    table: &Entity<TableState<ResultGrid>>,
+                    action: impl Fn(&mut TableState<ResultGrid>, &A, &mut Context<TableState<ResultGrid>>) + 'static,
+                ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+                    let table = table.clone();
+                    move |event, _, cx| table.update(cx, |table, cx| action(table, event, cx))
+                }
                 div()
                     .key_context("Results")
                     .on_action(cx.listener(|this, _: &EditCell, window, cx| {
@@ -1085,11 +1139,7 @@ impl QueryTab {
                     }))
                     .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
                     .on_action(cx.listener(|this, _: &DeleteRow, window, cx| {
-                        let cell = this.results.get(this.active_result).and_then(|grid| grid.read(cx).selected_cell());
-                        if let Some((line, _)) = cell {
-                            let row = this.row_at(line, cx);
-                            this.delete_row(row, window, cx);
-                        }
+                        this.delete_selected_rows(window, cx);
                     }))
                     .on_action(cx.listener(|this, _: &NextCell, window, cx| this.step_cell(true, window, cx)))
                     .on_action(cx.listener(|this, _: &PrevCell, window, cx| this.step_cell(false, window, cx)))
@@ -1100,7 +1150,17 @@ impl QueryTab {
                             window.dispatch_action(Box::new(SaveFile), cx);
                         }
                     }))
-                    .on_action(move |_: &CopyCell, _, cx| table.update(cx, |t, cx| copy_selected_cell(t, cx)))
+                    .on_action(on(&table, |t, _: &CopyCell, cx| copy_selection(t, false, cx)))
+                    .on_action(on(&table, |t, _: &CopyWithHeaders, cx| copy_selection(t, true, cx)))
+                    .on_action(on(&table, |t, _: &SelectAllCells, cx| select_all(t, cx)))
+                    .on_action(on(&table, |t, _: &ExtendUp, cx| extend_selection(t, -1, 0, cx)))
+                    .on_action(on(&table, |t, _: &ExtendDown, cx| extend_selection(t, 1, 0, cx)))
+                    .on_action(on(&table, |t, _: &ExtendLeft, cx| extend_selection(t, 0, -1, cx)))
+                    .on_action(on(&table, |t, _: &ExtendRight, cx| extend_selection(t, 0, 1, cx)))
+                    .on_mouse_up(MouseButton::Left, on(&table, |t, _: &MouseUpEvent, _| end_drag(t)))
+                    .on_mouse_up_out(MouseButton::Left, on(&table, |t, _: &MouseUpEvent, _| end_drag(t)))
+                    .child(canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {}).absolute().size_full())
+                    .relative()
                     .size_full()
                     .text_size(cx.theme().mono_font_size)
                     .font_family(cx.theme().mono_font_family.clone())
@@ -1120,7 +1180,7 @@ impl QueryTab {
                     .children(labels.into_iter().map(|l| Tab::new().label(l)))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         this.active_result = *ix;
-                        cx.notify();
+                        this.describe_selection(cx);
                     })),
             )
             .child(self.render_result_actions(cx)))

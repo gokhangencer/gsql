@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use gpui::{AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext};
 use gpui_component::{Root, WindowExt as _};
 
 use super::{Link, QueryTab, Workspace, connect::ConnectForm, keymap};
@@ -855,6 +855,7 @@ fn the_bar_switches_connection_and_database(cx: &mut TestAppContext) {
         user: String::new(),
         encrypt: true,
         trust_cert: false,
+        color: 0,
     };
     let first = store.save_connection(&saved("First", "master"), 1).unwrap();
     let second = store.save_connection(&saved("Second", "msdb"), 2).unwrap();
@@ -1002,4 +1003,146 @@ fn schemas_switch_and_complete_across(cx: &mut TestAppContext) {
         eprintln!("cleanup: {left}");
         std::panic::resume_unwind(panic);
     }
+}
+
+#[gpui::test]
+fn cells_are_selected_and_copied(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    cx.simulate_input("select * from (values (1, 'a', 0.5), (2, null, 1.25), (3, 'c', 2)) t (id, nick, price)");
+    let tab = run(&w, "f5", cx);
+    cx.run_until_parked();
+    let copied = |keys: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(keys);
+        cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default()
+    };
+    let none = Modifiers::default();
+    let left = |selector, modifiers, cx: &mut VisualTestContext| click(selector, MouseButton::Left, modifiers, 1, cx);
+    let selected = |cx: &mut VisualTestContext| tab.read_with(cx, |t, _| t.selected.clone());
+
+    // One cell is copied as it is, and clicking it again changes nothing.
+    left("cell-0-2", none, cx);
+    left("cell-0-2", none, cx);
+    assert_eq!(copied("ctrl-c", cx), "a");
+    assert_eq!(copied("ctrl-shift-c", cx), "nick\r\na\r\n");
+    assert_eq!(selected(cx), None);
+
+    // Dragging, also upwards, and the button is up afterwards.
+    let at = |selector, cx: &mut VisualTestContext| cx.debug_bounds(selector).unwrap().center();
+    let (from, to, away) = (at("cell-2-3", cx), at("cell-1-2", cx), at("cell-0-1", cx));
+    let (button, modifiers) = (MouseButton::Left, none);
+    cx.simulate_event(MouseDownEvent { position: from, button, modifiers, click_count: 1, first_mouse: false });
+    cx.simulate_event(MouseMoveEvent { position: to, pressed_button: Some(button), modifiers });
+    cx.simulate_event(MouseUpEvent { position: to, button, modifiers, click_count: 1 });
+    cx.simulate_event(MouseMoveEvent { position: away, pressed_button: None, modifiers });
+    assert_eq!(copied("ctrl-c", cx), "NULL\t1.25\r\nc\t2.00\r\n");
+    assert_eq!(selected(cx).as_deref(), Some("4 cells selected · Sum 3.25"));
+
+    // Shift extends from the first cell, with the mouse and the keyboard.
+    left("cell-0-1", none, cx);
+    left("cell-1-2", Modifiers { shift: true, ..none }, cx);
+    assert_eq!(copied("ctrl-c", cx), "1\ta\r\n2\tNULL\r\n");
+    assert_eq!(copied("shift-down shift-left ctrl-c", cx), "1\r\n2\r\n3\r\n");
+    assert_eq!(copied("shift-down ctrl-c", cx), "1\r\n2\r\n3\r\n", "ends at the last row");
+    assert_eq!(copied("up ctrl-c", cx), "2", "an arrow alone moves on from the current cell");
+
+    // Rows by number, columns by header, and Ctrl for some more.
+    left("cell-0-0", none, cx);
+    left("cell-2-0", Modifiers { control: true, ..none }, cx);
+    assert_eq!(copied("ctrl-shift-c", cx), "id\tnick\tprice\r\n1\ta\t0.50\r\n3\tc\t2.00\r\n");
+    left("header-3", none, cx);
+    assert_eq!(copied("ctrl-c", cx), "0.50\r\n1.25\r\n2.00\r\n");
+    left("cell-0-1", Modifiers { control: true, ..none }, cx);
+    assert_eq!(copied("ctrl-c", cx), "1\t0.50\r\n\t1.25\r\n\t2.00\r\n");
+
+    let all = "1\ta\t0.50\r\n2\tNULL\t1.25\r\n3\tc\t2.00\r\n";
+    assert_eq!(copied("ctrl-a ctrl-c", cx), all);
+    left("cell-1-1", none, cx);
+    left("header-0", none, cx);
+    assert_eq!(copied("ctrl-c", cx), all);
+
+    // A right click keeps a selection it is part of, and otherwise selects.
+    left("cell-0-1", none, cx);
+    left("cell-1-1", Modifiers { shift: true, ..none }, cx);
+    click("cell-1-1", MouseButton::Right, none, 1, cx);
+    // The first Escape closes the menu, not the selection.
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(copied("ctrl-c", cx), "1\r\n2\r\n");
+    click("cell-2-2", MouseButton::Right, none, 1, cx);
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(copied("ctrl-c", cx), "c");
+
+    // Escape takes the selection away, and the arrow keys start again.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(copied("ctrl-c", cx), "c", "nothing new is copied");
+    assert!(tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().selection.head().is_none()));
+    cx.simulate_keystrokes("down");
+    assert!(tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().selection.head().is_some()));
+}
+
+#[gpui::test]
+fn dragging_out_of_the_grid_scrolls(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    cx.simulate_input("select top 500 row_number() over (order by a.object_id) from sys.all_objects a");
+    let tab = run(&w, "f5", cx);
+    cx.run_until_parked();
+    let from = cx.debug_bounds("cell-1-1").unwrap().center();
+    let bounds = tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().bounds.get());
+    let below = gpui::point(from.x, bounds.bottom() + gpui::px(30.));
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    let lines = |cx: &mut VisualTestContext| {
+        tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().selected_rows().len())
+    };
+    cx.simulate_event(MouseDownEvent { position: from, button, modifiers, click_count: 1, first_mouse: false });
+    cx.simulate_event(MouseMoveEvent { position: below, pressed_button: Some(button), modifiers });
+    for _ in 0..300 {
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    assert_eq!(lines(cx), 499, "from the second row to the last one");
+    cx.simulate_event(MouseUpEvent { position: below, button, modifiers, click_count: 1 });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(cx.debug_bounds("cell-499-1").is_some(), "the last row is on the screen");
+}
+
+#[gpui::test]
+fn a_connection_has_a_color_and_tabs_say_where_they_are(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let saved = SavedConnection {
+        name: "Prod".into(),
+        engine: Engine::Oracle,
+        server: "nowhere.invalid:1521/x".into(),
+        database: "APP".into(),
+        user: "gsql_no_such_user".into(),
+        ..Default::default()
+    };
+    let id = store.save_connection(&saved, 1).unwrap();
+    store.save_tabs(&[crate::store::SavedTab { title: "Query 1".into(), connection: Some(id), ..Default::default() }]).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    let form = w.update_in(cx, |w, window, cx| w.open_connect(Some(SavedConnection { id, ..saved.clone() }), window, cx));
+    form.update(cx, |f, cx| {
+        f.set_color(1);
+        f.save(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(store.connections().unwrap()[0].color, 1);
+    let tab = active(&w, cx);
+    let lines = w.read_with(cx, |w, cx| w.describe_tab(tab.read(cx)));
+    let text: Vec<String> = lines.into_iter().map(|(label, value)| format!("{label}: {value}")).collect();
+    assert_eq!(
+        text,
+        ["Connection: Prod", "Server: nowhere.invalid:1521/x (Oracle)", "Schema: APP", "User: gsql_no_such_user", "State: Not connected"]
+    );
 }

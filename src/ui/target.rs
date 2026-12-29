@@ -10,7 +10,7 @@ use gpui_component::{
     spinner::Spinner,
 };
 
-use super::{Link, Workspace, confirm, connect::saved_options, engine_icon::engine_icon};
+use super::{Link, Workspace, confirm, connect::saved_options, engine_icon::engine_icon, palette};
 use crate::{db::Engine, store::SavedConnection};
 
 /// The entry of the connection list that opens the connect dialog. No saved connection has this id.
@@ -21,12 +21,14 @@ pub struct Choice<T> {
     value: T,
     title: SharedString,
     engine: Option<Engine>,
+    color: Option<Hsla>,
 }
 
 impl<T> Choice<T> {
     fn row(&self) -> Div {
         h_flex()
             .gap_1p5()
+            .children(self.color.map(|color| div().size(px(8.)).flex_shrink_0().rounded_full().bg(color)))
             .children(self.engine.map(|engine| engine_icon(engine).small().flex_shrink_0()))
             .child(div().truncate().child(self.title.clone()))
     }
@@ -218,8 +220,8 @@ impl Workspace {
         self.target.shown = now.clone();
         cx.defer_in(window, move |this, window, cx| {
             let mut connections: Vec<_> =
-                now.connections.iter().map(|c| Choice { value: c.id, title: describe(c), engine: Some(c.engine) }).collect();
-            connections.push(Choice { value: NEW_CONNECTION, title: "New connection…".into(), engine: None });
+                now.connections.iter().map(|c| Choice { value: c.id, title: describe(c), engine: Some(c.engine), color: palette::tag(c.color, cx) }).collect();
+            connections.push(Choice { value: NEW_CONNECTION, title: "New connection…".into(), engine: None, color: None });
             this.target.connection.update(cx, |list, cx| {
                 list.set_items(SearchableVec::new(connections), window, cx);
                 // Forgotten connections are not in the list.
@@ -229,7 +231,7 @@ impl Workspace {
             if !now.database.is_empty() && !names.contains(&now.database) {
                 names.insert(0, now.database.clone());
             }
-            let names: Vec<_> = names.into_iter().map(|n| Choice { title: n.clone().into(), value: n, engine: None }).collect();
+            let names: Vec<_> = names.into_iter().map(|n| Choice { title: n.clone().into(), value: n, engine: None, color: None }).collect();
             this.target.database.update(cx, |list, cx| {
                 list.set_items(SearchableVec::new(names), window, cx);
                 list.set_selected_value(&now.database, window, cx);
@@ -243,13 +245,15 @@ impl Workspace {
         let connecting = tab.is_some_and(|t| t.link == Link::Connecting);
         let schemas = tab.is_some_and(|t| t.engine().schema_is_database());
         let connected = tab.is_some_and(|t| t.options.is_some());
+        let color = tab.and_then(|t| self.connection_of(t)).and_then(|c| palette::tag(c.color, cx));
         h_flex()
             .flex_shrink_0()
             .gap_2()
             .px_2()
             .py_1()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(color.unwrap_or(cx.theme().border))
+            .when_some(color, |bar, color| bar.bg(color.opacity(0.14)))
             .child(
                 div().debug_selector(|| "target-connection".into()).w(px(420.)).min_w(px(160.)).child(
                     Select::new(&self.target.connection)
