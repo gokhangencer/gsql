@@ -5,6 +5,8 @@
 A small, fast SQL client in Rust for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS.
 One file, no installation. Windows only for now.
 
+**[Download gsql.exe](https://github.com/gokhangencer/gsql/releases/latest/download/gsql.exe)** (64-bit Windows 10 version 1903 or later)
+
 ## Features
 
 **Connections**
@@ -54,7 +56,10 @@ The Oracle tests create objects named `GSQL_TEST_*` in the user's own schema and
 
     GSQL_TEST_ORACLE=host:1521/service GSQL_TEST_ORACLE_USER=... GSQL_TEST_ORACLE_PASSWORD=... cargo test --test oracle -- --ignored
 
-`target\release\gsql.exe` is all that another computer needs (64-bit Windows 10 version 1903 or later). Connections,
+`scripts\release.ps1` builds the program without paths of this computer in it, and with `-Publish` puts it on the
+releases page under the version in `Cargo.toml`.
+
+`gsql.exe` is all that another computer needs (64-bit Windows 10 version 1903 or later). Connections,
 history and passwords are not part of it.
 
 ## Engines
