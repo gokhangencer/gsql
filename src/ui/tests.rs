@@ -478,26 +478,73 @@ fn file_tree_opens_folders_and_files(cx: &mut TestAppContext) {
     let root = std::env::temp_dir().join(format!("gsql-files-{}", std::process::id()));
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("b.sql"), "select 'b'").unwrap();
+    std::fs::write(root.join("C.PKB"), "").unwrap();
+    std::fs::write(root.join("notes.txt"), "not a script").unwrap();
+    std::fs::write(root.join("sql"), "no extension").unwrap();
     std::fs::write(root.join("sub").join("a.sql"), "select 'a'").unwrap();
     let store = Arc::new(Store::in_memory().unwrap());
     store.set_setting(super::FOLDER, &root.to_string_lossy()).unwrap();
     let (w, mut cx) = open(&store, cx);
     let tree = w.read_with(&cx, |w, _| w.file_tree.clone());
-    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "b.sql"]);
+    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "b.sql", "C.PKB"]);
     tree.update(&mut cx, |t, cx| t.click(root.join("sub"), true, cx));
     cx.run_until_parked();
-    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "a.sql", "b.sql"]);
+    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "a.sql", "b.sql", "C.PKB"]);
     tree.update(&mut cx, |t, cx| t.click(root.join("sub").join("a.sql"), false, cx));
     cx.run_until_parked();
     assert_eq!(text(&w, &mut cx), "select 'a'");
 
     tree.update(&mut cx, |t, cx| t.collapse_all(cx));
-    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "b.sql"]);
+    assert_eq!(tree.read_with(&cx, |t, _| t.names()), ["sub", "b.sql", "C.PKB"]);
     tree.update(&mut cx, |t, cx| t.close_root(cx));
     cx.run_until_parked();
     assert!(tree.read_with(&cx, |t, _| t.names()).is_empty());
     assert_eq!(text(&w, &mut cx), "select 'a'", "open files stay open");
     assert_eq!(store.setting(super::FOLDER).unwrap().as_deref(), Some(""), "stays closed after a restart");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[gpui::test]
+fn opened_and_saved_files_are_listed_as_recent(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("gsql-recent-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["a.sql", "b.sql", "c.sql"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_setting(super::FOLDER, &root.to_string_lossy()).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    let tree = w.read_with(cx, |w, _| w.file_tree.clone());
+    let names = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.names());
+    cx.simulate_keystrokes("ctrl-alt-f");
+    for name in ["a.sql", "b.sql"] {
+        tree.update(cx, |t, cx| t.click(root.join(name), false, cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(names(cx), ["a.sql", "b.sql", "c.sql"], "the folder does not change");
+
+    // The same keys again switch to the recent files, once the panel has the keyboard.
+    cx.simulate_keystrokes("ctrl-alt-f");
+    assert_eq!(names(cx), ["a.sql", "b.sql", "c.sql"]);
+    cx.simulate_keystrokes("ctrl-alt-f");
+    assert_eq!(names(cx), ["b.sql", "a.sql"]);
+    assert_eq!(store.setting(super::SHOW_RECENT).unwrap().as_deref(), Some("1"), "stays so after a restart");
+
+    let row = cx.debug_bounds("file-1").unwrap().center();
+    cx.simulate_click(row, Modifiers::default());
+    assert_eq!(text(&w, cx), "a.sql");
+    assert_eq!(names(cx), ["b.sql", "a.sql"], "rows do not move under the pointer");
+    cx.simulate_keystrokes("ctrl-s");
+    assert_eq!(names(cx), ["a.sql", "b.sql"], "saving moves the file up");
+    cx.simulate_keystrokes("ctrl-alt-f down enter");
+    assert_eq!(text(&w, cx), "b.sql");
+
+    w.update_in(cx, |w, window, cx| w.open_path(root.join("missing.sql"), window, cx));
+    tree.update(cx, |_, cx| cx.emit(super::FileTreeEvent::ForgetRecent(root.join("b.sql"))));
+    cx.run_until_parked();
+    assert_eq!(names(cx), ["a.sql"]);
+    assert_eq!(store.recent_files().unwrap().len(), 1);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1289,7 +1336,10 @@ fn results_are_read_and_shown_in_pages(cx: &mut TestAppContext) {
     // A result that ends is read to its end, also in an open transaction, which stopping could undo.
     replace_text(&tab, "select top 1203 row_number() over (order by (select 1)) n from sys.all_columns", cx);
     run(&w, "f5", cx);
-    turn(&tab, "alt-pagedown alt-pagedown alt-pagedown", cx);
+    // One at a time: a key pressed while more rows are read does nothing.
+    for _ in 0..3 {
+        turn(&tab, "alt-pagedown", cx);
+    }
     assert_eq!(page(&tab, cx), (2, 1203, false, "1001".into(), "1203".into()));
     // The buttons below the grid.
     let none = Modifiers::default();
@@ -1450,4 +1500,212 @@ fn tabs_that_do_not_fit_are_in_a_menu(cx: &mut TestAppContext) {
     }
     settle(cx);
     assert!(cx.debug_bounds("all-tabs").is_none());
+}
+
+#[gpui::test]
+fn two_databases_are_compared(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let names = ["l", "r"].map(|side| format!("gsql_test_compare_{side}{}", std::process::id()));
+    let saved = |database: &str, name: &str| SavedConnection {
+        engine: Engine::SqlServer,
+        server: r"(localdb)\MSSQLLocalDB".into(),
+        database: database.into(),
+        encrypt: true,
+        name: name.into(),
+        ..Default::default()
+    };
+    let right = store.save_connection(&saved("", "Right"), 1).unwrap();
+    let left = store.save_connection(&saved(&names[0], "Left"), 2).unwrap();
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    let mut script = names.iter().map(|db| format!("create database {db};\ngo\n")).collect::<String>();
+    script += &format!(
+        "use {};\ngo\ncreate table pet (id int primary key, name varchar(20)); create table same (id int); create table gone (id int);\ngo
+         create view v as select 1 as a;\ngo\nuse {};\ngo
+         create table pet (id int primary key, name varchar(30), age int); create table same (id int);\ngo\ncreate view v as select 2 as a;",
+        names[0], names[1]
+    );
+    replace_text(&active(&w, cx), &script, cx);
+    let tab = run(&w, "f5", cx);
+    let made = tab.read_with(cx, |t, _| t.messages.iter().all(|m| m.0 != MessageKind::Error));
+
+    let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(made);
+        tab.update(cx, |t, _| (t.connection_id, t.database) = (Some(left), names[0].clone()));
+        cx.simulate_keystrokes("ctrl-alt-d");
+        let view = w.read_with(cx, |w, _| w.compare.clone().unwrap());
+        view.update_in(cx, |v, window, cx| v.pick_connection(1, right, Some(names[1].clone()), window, cx));
+        wait(cx, "names", |cx| view.read_with(cx, |v, _| v.is_idle_and_ready()));
+        // F5 compares instead of running the query behind it.
+        cx.simulate_keystrokes("f5");
+        wait(cx, "comparison", |cx| view.read_with(cx, |v, _| v.is_idle_and_ready()));
+        assert_eq!(view.read_with(cx, |v, _| v.problem()), None);
+        use crate::db::compare::Status::*;
+        let listed = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.listed());
+        let named = |all: &[(&str, crate::db::compare::Status)]| all.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
+        assert_eq!(listed(cx), named(&[("gone", OnlyLeft), ("pet", Different), ("v", Different)]));
+        // The mouse and the keyboard select what is shown below.
+        click("compared-0", MouseButton::Left, Modifiers::default(), 1, cx);
+        assert_eq!(view.read_with(cx, |v, _| v.changed_lines()), 1);
+        cx.simulate_keystrokes("down");
+        assert_eq!(view.read_with(cx, |v, _| v.changed_lines()), 2, "a changed column and a new one");
+        // Both scripts, and the one for the right side in a query on that database.
+        click("show-scripts", MouseButton::Left, Modifiers::default(), 1, cx);
+        let [to_left, to_right] = view.read_with(cx, |v, cx| v.shown_scripts(cx));
+        assert!(to_left.contains("ALTER TABLE dbo.pet ADD age int NULL;"), "{to_left}");
+        assert!(to_right.contains("ALTER TABLE dbo.pet DROP COLUMN age;"), "{to_right}");
+        click("open-script-1", MouseButton::Left, Modifiers::default(), 1, cx);
+        let script = active(&w, cx);
+        wait(cx, "connection", |cx| script.read_with(cx, |t, _| t.link == Link::Online));
+        assert!(!w.read_with(cx, |w, _| w.show_compare));
+        assert_eq!(script.read_with(cx, |t, cx| (t.database.clone(), t.text(cx))), (names[1].clone(), to_right));
+        run(&w, "f5", cx);
+        w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+        // The tab of the comparison is behind the queries.
+        click("compare-tab", MouseButton::Left, Modifiers::default(), 1, cx);
+        cx.simulate_keystrokes("f5");
+        wait(cx, "comparison", |cx| view.read_with(cx, |v, _| v.is_idle_and_ready()));
+        assert_eq!(listed(cx), named(&[("gone", OnlyLeft), ("v", Different)]));
+        view.update(cx, |v, cx| v.swap(cx));
+        assert_eq!(listed(cx)[0], ("gone".to_string(), OnlyRight));
+        view.update(cx, |v, cx| v.set_view(super::compare_view::View::Only(Same), cx));
+        assert_eq!(listed(cx), named(&[("pet", Same), ("same", Same)]));
+
+        // It stays when a query is shown, and is gone once closed.
+        cx.simulate_keystrokes("escape");
+        assert!(w.read_with(cx, |w, _| !w.show_compare && w.compare.is_some()));
+        cx.simulate_keystrokes("ctrl-alt-d");
+        assert_eq!(listed(cx).len(), 2);
+        let close = cx.debug_bounds("close-compare").unwrap().center();
+        cx.simulate_click(close, Modifiers::default());
+        assert!(w.read_with(cx, |w, _| !w.show_compare && w.compare.is_none()));
+    }));
+    let drop = names.iter().map(|db| format!("alter database {db} set single_user with rollback immediate; drop database {db};\n"));
+    replace_text(&tab, &format!("use master;\ngo\n{}", drop.collect::<String>()), cx);
+    w.update_in(cx, |w, window, cx| w.activate(0, window, cx));
+    run(&w, "f5", cx);
+    let left = tab.read_with(cx, |t, _| t.messages.iter().filter(|m| m.0 == MessageKind::Error).map(|m| m.1.to_string()).collect::<Vec<_>>());
+    if let Err(panic) = check {
+        eprintln!("cleanup: {left:?}");
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(left, Vec::<String>::new());
+}
+
+#[gpui::test]
+fn two_queries_are_side_by_side(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    let left = active(&w, cx);
+    replace_text(&left, "select 'left'", cx);
+    cx.simulate_keystrokes("ctrl-alt-n");
+    let right = active(&w, cx);
+    assert!(left != right);
+    // The new one has a session of its own on the same server.
+    wait(cx, "connection", |cx| right.read_with(cx, |t, _| t.link == Link::Online));
+    replace_text(&right, "select 'right'", cx);
+    let center = |pane: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(pane).expect("a pane").center();
+    assert!(center("other-pane", cx).x < center("active-pane", cx).x);
+    run(&w, "f5", cx);
+    assert_eq!(cell(&right, 0, cx).as_deref(), Some("right"));
+    assert!(left.read_with(cx, |t, _| t.results.is_empty()));
+
+    // A click makes the pane the active one, and nothing moves.
+    let there = center("other-pane", cx);
+    cx.simulate_click(there, Modifiers::default());
+    assert!(active(&w, cx) == left);
+    assert_eq!(center("active-pane", cx).x, there.x);
+    run(&w, "f5", cx);
+    assert_eq!(cell(&left, 0, cx).as_deref(), Some("left"));
+    // So does the keyboard, however it gets there.
+    cx.simulate_keystrokes("f6");
+    assert!(active(&w, cx) == right);
+    left.update_in(cx, |t, window, cx| t.focus_editor(window, cx));
+    cx.run_until_parked();
+    assert!(active(&w, cx) == left);
+
+    // A third tab takes the place of the active one; it comes back with the split.
+    cx.simulate_keystrokes("ctrl-n");
+    let third = active(&w, cx);
+    assert!(w.read_with(cx, |w, _| w.other == Some(right.clone())));
+    assert!(center("active-pane", cx).x < center("other-pane", cx).x);
+    w.update(cx, |w, cx| w.save_now(cx)).unwrap();
+    let (again, mut second) = open(&store, &mut cx.cx.clone());
+    assert_eq!(again.read_with(&mut second, |w, _| w.tabs.iter().position(|t| Some(t) == w.other.as_ref())), Some(1));
+
+    // Closing either one leaves the other.
+    cx.simulate_keystrokes("ctrl-w");
+    assert!(active(&w, cx) == right && w.read_with(cx, |w, _| w.other.is_none() && !w.tabs.contains(&third)));
+    // An existing tab goes beside from its menu.
+    click("tab-0", MouseButton::Right, Modifiers::default(), 1, cx);
+    cx.simulate_keystrokes("down enter");
+    assert!(active(&w, cx) == left && w.read_with(cx, |w, _| w.other == Some(right.clone())));
+    cx.simulate_keystrokes("ctrl-alt-n");
+    assert!(active(&w, cx) == left && w.read_with(cx, |w, _| w.other.is_none() && w.tabs.len() == 2));
+}
+
+#[gpui::test]
+fn a_tab_shows_that_it_is_running_behind_another(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.simulate_keystrokes("ctrl-n ctrl-shift-tab");
+    connect(&w, cx);
+    let tab = active(&w, cx);
+    replace_text(&tab, "waitfor delay '00:00:02'", cx);
+    assert!(cx.debug_bounds("tab-busy").is_none());
+    cx.simulate_keystrokes("f5 ctrl-tab");
+    cx.run_until_parked();
+    assert!(active(&w, cx) != tab && tab.read_with(cx, |t, _| t.is_running()));
+    let busy = cx.debug_bounds("tab-busy").expect("a spinner").center();
+    assert!(cx.debug_bounds("tab-0").unwrap().contains(&busy));
+    wait(cx, "the end", |cx| tab.read_with(cx, |t, _| !t.is_running()));
+    assert!(cx.debug_bounds("tab-busy").is_none());
+}
+
+#[gpui::test]
+fn the_bar_changes_the_isolation_level(cx: &mut TestAppContext) {
+    use crate::db::isolation::Isolation::{self, *};
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let tab = active(&w, cx);
+    let saved = SavedConnection { server: r"(localdb)\MSSQLLocalDB".into(), encrypt: true, ..Default::default() };
+    let options = super::saved_options(&saved).unwrap();
+    tab.update_in(cx, |t, window, cx| t.connect(options.clone(), window, cx));
+    let shows = |cx: &mut VisualTestContext, level: Isolation| {
+        wait(cx, level.label(), |cx| tab.read_with(cx, |t, _| t.knows_isolation() && t.isolation() == level));
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |w, cx| w.target.isolation.read(cx).selected_value().copied()), Some(level));
+    };
+    let check = "select transaction_isolation_level from sys.dm_exec_sessions where session_id = @@spid";
+    let on_server = |cx: &mut VisualTestContext| {
+        replace_text(&tab, check, cx);
+        cell(&run(&w, "f5", cx), 0, cx)
+    };
+    shows(cx, ReadCommitted);
+
+    // Chosen in the list with the mouse and the keyboard. Neither the messages nor the history show it.
+    click("target-isolation", MouseButton::Left, Modifiers::default(), 1, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    shows(cx, RepeatableRead);
+    assert!(tab.read_with(cx, |t, _| t.messages.is_empty() && !t.show_results));
+    assert_eq!(on_server(cx).as_deref(), Some("3"));
+    assert_eq!(store.search_history("", 10).unwrap().len(), 1);
+
+    // A script changes it too, and the bar follows.
+    replace_text(&tab, "set transaction isolation level serializable", cx);
+    run(&w, "f5", cx);
+    shows(cx, Serializable);
+
+    // A choice is kept for a new session on the same server, and a script starts only after it is in force.
+    tab.update(cx, |t, cx| t.set_isolation(ReadUncommitted, cx));
+    shows(cx, ReadUncommitted);
+    tab.update(cx, |t, cx| t.disconnect(cx));
+    assert_eq!(on_server(cx).as_deref(), Some("1"));
 }

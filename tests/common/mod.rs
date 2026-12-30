@@ -1,6 +1,12 @@
 //! Drives a session the way a query tab does.
 #![allow(dead_code)]
 
+use gsql::db::{
+    catalog::Catalog,
+    isolation::Isolation,
+    compare::{Cell, Comparison, Section, Status, Verdict},
+    sync::Side,
+};
 use futures::{StreamExt, channel::mpsc::Receiver, executor::block_on};
 use gsql::{
     db::{
@@ -71,6 +77,20 @@ pub fn row(set: &ResultSet, row: usize) -> Vec<Option<&str>> {
 }
 
 impl Conn {
+    /// Every level the engine offers can be set and is what the server then reports.
+    pub fn check_isolation(&mut self) {
+        let engine = self.engine;
+        let query = Isolation::query(engine).unwrap();
+        let current = |conn: &mut Self| Isolation::read(engine, &conn.run(query).sets[0]);
+        assert_eq!(current(self), Some(Isolation::default_of(engine)));
+        for level in Isolation::of(engine) {
+            let out = self.run(&level.statement(engine));
+            assert_eq!(out.errors, Vec::<String>::new());
+            assert_eq!(out.transactions, Vec::<bool>::new());
+            assert_eq!(current(self), Some(*level));
+        }
+    }
+
     pub fn save(&mut self, changes: Vec<Change>) -> Result<Vec<Option<ResultSet>>, String> {
         assert!(self.session.save(changes));
         match block_on(self.events.next()) {
@@ -150,4 +170,62 @@ impl Conn {
         self.save(vec![target.delete(|_| Some("1")).unwrap()]).unwrap();
         assert_eq!(self.run(&sql).sets[0].rows(), 1);
     }
+}
+
+/// Reads two databases and tells what differs: every object that is not the same, and the changed lines of tables.
+#[allow(dead_code)]
+pub fn differences(left: (&Catalog, &str, Option<&str>), right: (&Catalog, &str, Option<&str>)) -> Vec<String> {
+    let read = |(catalog, database, schema): (&Catalog, &str, Option<&str>)| {
+        futures::executor::block_on(catalog.structure(database, schema)).unwrap()
+    };
+    let c = Comparison::new(read(left), read(right));
+    let mut out = Vec::new();
+    for pair in c.pairs.iter().filter(|p| p.status != Status::Same) {
+        out.push(format!("{} {:?}", c.object(pair).name, pair.status));
+        if pair.status != Status::Different {
+            continue;
+        }
+        for line in c.lines(pair).iter().filter(|l| l.verdict.is_difference() && l.section != Section::Source) {
+            let text = |cells: &[Cell]| {
+                let all = line.verdict != Verdict::Different;
+                let shown = cells.iter().enumerate().filter(|(ix, c)| *ix == 0 || !c.text.is_empty() && (all || c.verdict == Verdict::Different));
+                shown.map(|(_, c)| c.text.as_str()).collect::<Vec<_>>().join(" ")
+            };
+            out.push(format!("  {} | {}", text(&line.left), text(&line.right)));
+        }
+    }
+    out
+}
+
+/// Runs the scripts that make the right database like the left one, on `target`, until nothing changes any more.
+/// Returns the errors of the last round, with their scripts.
+#[allow(dead_code)]
+pub fn synchronize(left: (&Catalog, &str, Option<&str>), right: (&Catalog, &str, Option<&str>), target: &mut Conn) -> Vec<String> {
+    let read = |(catalog, database, schema): (&Catalog, &str, Option<&str>)| {
+        futures::executor::block_on(catalog.structure(database, schema)).unwrap()
+    };
+    let mut errors = Vec::new();
+    // Scripts are for one object each, so one may need another that comes later.
+    for _ in 0..4 {
+        errors.clear();
+        let c = Comparison::new(read(left), read(right));
+        for pair in &c.pairs {
+            let script = c.script(pair, Side::Right);
+            if script.lines().all(|line| line.starts_with("--")) {
+                continue;
+            }
+            for error in target.run(&script).errors {
+                errors.push(format!("{error}\n{script}"));
+            }
+            match target.engine {
+                Engine::SqlServer => drop(target.run("if @@trancount > 0 rollback")),
+                Engine::Postgres => drop(target.run("rollback")),
+                _ => {}
+            }
+        }
+        if errors.is_empty() {
+            break;
+        }
+    }
+    errors
 }

@@ -15,7 +15,8 @@ actions!(
         CopyWithHeaders, SelectAllCells, ExtendUp, ExtendDown, ExtendLeft, ExtendRight,
         NextPage, PrevPage,
         EditCell, SaveChanges, AddRow, DeleteRow, NextCell, PrevCell,
-        ShowGit, CommitChanges
+        ShowGit, CommitChanges, CompareSchemas,
+        SplitView, OtherPane
     ]
 );
 
@@ -75,6 +76,10 @@ const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("SaveChanges", RESULTS, &["ctrl-s"]),
     ("ShowGit", CONTEXT, &["ctrl-alt-g"]),
     ("CommitChanges", GIT, &["ctrl-enter"]),
+    ("CompareSchemas", CONTEXT, &["ctrl-alt-d"]),
+    // Not Ctrl+\\, which many keyboard layouts have no key for.
+    ("SplitView", CONTEXT, &["ctrl-alt-n"]),
+    ("OtherPane", CONTEXT, &["f6"]),
     ("EditKeymap", CONTEXT, &[]),
     ("ToggleTheme", CONTEXT, &[]),
 ];

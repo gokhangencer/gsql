@@ -45,6 +45,8 @@ pub enum ExplorerEvent {
     /// Opens a tab on the connection, optionally with a script that runs at once.
     Query { connection: SavedConnection, database: Option<String>, sql: String, run: bool },
     InsertText(String),
+    /// Compares the database with another one.
+    Compare { connection: SavedConnection, database: String },
     Problem(String),
     /// The keyboard goes back to the editor.
     Leave,
@@ -83,6 +85,19 @@ pub fn folder_of(kind: ObjectKind) -> Folder {
         ObjectKind::Synonym => Folder::Synonyms,
         ObjectKind::Sequence => Folder::Sequences,
         ObjectKind::Type => Folder::Types,
+    }
+}
+
+pub fn folder_icon(folder: Folder) -> LucideIcon {
+    match folder {
+        Folder::Tables => LucideIcon::Table,
+        Folder::Views => LucideIcon::Eye,
+        Folder::Procedures => LucideIcon::ScrollText,
+        Folder::Functions => LucideIcon::SquareFunction,
+        Folder::Packages => LucideIcon::Package,
+        Folder::Synonyms => LucideIcon::Tag,
+        Folder::Sequences => LucideIcon::ListOrdered,
+        Folder::Types => LucideIcon::Shapes,
     }
 }
 
@@ -298,16 +313,7 @@ impl Explorer {
         catalog: &Entity<ServerCatalog>,
         cx: &mut Context<Self>,
     ) {
-        let icon = match folder {
-            Folder::Tables => LucideIcon::Table,
-            Folder::Views => LucideIcon::Eye,
-            Folder::Procedures => LucideIcon::ScrollText,
-            Folder::Functions => LucideIcon::SquareFunction,
-            Folder::Packages => LucideIcon::Package,
-            Folder::Synonyms => LucideIcon::Tag,
-            Folder::Sequences => LucideIcon::ListOrdered,
-            Folder::Types => LucideIcon::Shapes,
-        };
+        let icon = folder_icon(folder);
         let engine = catalog.read(cx).source.engine;
         // Otherwise the schema is already shown above.
         let (name, label) = if engine.schema_is_database() {
@@ -590,6 +596,17 @@ impl Explorer {
                 menu = menu.item(item(
                     "New Table…",
                     Rc::new(move |this, window, cx| this.new_table(server, &database, window, cx)),
+                ));
+            }
+            if folder.is_none() {
+                let database = database.clone();
+                menu = menu.item(item(
+                    "Compare Schema…",
+                    Rc::new(move |this, _, cx| {
+                        if let Some(connection) = this.connection(server).cloned() {
+                            cx.emit(ExplorerEvent::Compare { connection, database: database.to_string() });
+                        }
+                    }),
                 ));
             }
             let database = database.clone();

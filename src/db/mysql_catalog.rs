@@ -12,6 +12,25 @@ pub(super) fn literal(text: &str) -> String {
     if text.is_empty() { "''".into() } else { out }
 }
 
+/// The default of a row `c` of `information_schema.columns` as SQL writes it. MySQL gives a constant as plain text and an
+/// expression with escaped quotes, MariaDB both as SQL.
+pub const DEFAULT: &str = "CASE WHEN c.column_default IS NULL THEN NULL
+                WHEN VERSION() LIKE '%MariaDB%' THEN NULLIF(c.column_default, 'NULL')
+                WHEN c.column_default LIKE 'CURRENT_TIMESTAMP%' AND c.data_type IN ('timestamp', 'datetime') THEN c.column_default
+                WHEN c.extra LIKE '%DEFAULT_GENERATED%' THEN CONCAT('(', REPLACE(c.column_default, CONCAT(CHAR(92), ''''), ''''), ')')
+                WHEN c.data_type = 'bit' OR c.numeric_precision IS NOT NULL THEN c.column_default
+                ELSE QUOTE(c.column_default) END";
+
+/// Other attributes of the same row, whose table is `t`.
+pub const EXTRA: &str = "CONCAT_WS(' ',
+                IF(c.collation_name <> t.table_collation, CONCAT('COLLATE ', c.collation_name), NULL),
+                IF(c.extra LIKE '%on update%', SUBSTRING(c.extra, LOCATE('on update', LOWER(c.extra))), NULL),
+                IF(c.extra LIKE '%INVISIBLE%', 'INVISIBLE', NULL))";
+
+/// Returns a row where the server knows check constraints.
+pub const HAS_CHECKS: &str = "SELECT 1 FROM information_schema.tables
+     WHERE table_schema = 'information_schema' AND table_name = 'CHECK_CONSTRAINTS'";
+
 pub fn databases() -> String {
     "SELECT schema_name FROM information_schema.schemata
      ORDER BY schema_name IN ('information_schema', 'mysql', 'performance_schema', 'sys'), schema_name"

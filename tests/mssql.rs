@@ -344,6 +344,34 @@ fn scripts_recreate_a_database() {
         assert_eq!(b.run(&again).errors, Vec::<String>::new(), "{again}");
         assert_eq!(script(to, false), first);
 
+        let compare = || common::differences((&catalog, from, None), (&catalog, to, None));
+        assert_eq!(compare(), Vec::<String>::new());
+        let changed = b.run(
+            "ALTER TABLE app.Animal ALTER COLUMN Amount real;\nALTER TABLE app.Animal ADD Extra int NOT NULL DEFAULT 0;
+             DROP INDEX IX_Code ON app.Animal; CREATE UNIQUE INDEX IX_Code ON app.Animal (Code, Id) INCLUDE (Price) WHERE Keeper IS NOT NULL;
+             ALTER TABLE app.Animal DROP CONSTRAINT CK_Price;\nGO
+             ALTER VIEW dbo.B_First AS SELECT Id, Part FROM app.Animal;\nGO
+             DROP SYNONYM dbo.Pet; CREATE TABLE dbo.Fresh (Id int);\nGO
+             ALTER TRIGGER app.OnAnimal ON app.Animal AFTER INSERT AS SET NOCOUNT OFF;",
+        );
+        assert_eq!(changed.errors, Vec::<String>::new());
+        assert_eq!(compare(), [
+            "Animal Different",
+            "  Amount float | Amount real",
+            "   | Extra int NOT NULL DEFAULT ((0))",
+            "  IX_Code (Code DESC, Id) | IX_Code (Code, Id)",
+            "  CK_Price ([Price]>(0)) | ",
+            "  OnAnimal | OnAnimal",
+            "  CREATE TRIGGER app.OnAnimal ON app.Animal AFTER INSERT AS SET NOCOUNT ON; | \
+             CREATE TRIGGER app.OnAnimal ON app.Animal AFTER INSERT AS SET NOCOUNT OFF;",
+            "Fresh OnlyRight",
+            "B_First Different",
+            "Pet OnlyLeft",
+        ]);
+        // The scripts undo the changes.
+        assert_eq!(common::synchronize((&catalog, from, None), (&catalog, to, None), b), Vec::<String>::new());
+        assert_eq!(compare(), Vec::<String>::new());
+
         let objects = block_on(catalog.objects(from)).unwrap();
         let feed = objects.iter().find(|o| &*o.name == "Feed").unwrap();
         let parameters = block_on(catalog.parameters(from, feed)).unwrap();
@@ -413,4 +441,9 @@ fn designs_change_tables() {
         assert_eq!(read("Animal"), now);
         assert_eq!(a.run("SELECT @@TRANCOUNT").sets[0].cell(0, 0), Some("0"));
     });
+}
+
+#[test]
+fn changes_the_isolation_level() {
+    connect().check_isolation();
 }

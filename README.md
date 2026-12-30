@@ -15,10 +15,10 @@ One file, no installation. Windows only for now.
 - SQL Server (Windows or SQL login, named instances, LocalDB, shared memory), PostgreSQL, MySQL, MariaDB and Oracle
 - A color of its own for each connection, shown on its tabs, in the bar above the editor and in the explorer, so that production
   does not look like test
-- Tabs with the logo of their engine; pointing at one shows the server, database and user
+- Tabs with the logo of their engine, or a spinner while a query runs in them; pointing at one shows the server, database and user
 - Named connections that can be edited, "Test connection", and download links when a client or server is missing
 - Passwords only in Windows Credential Manager; encrypted connections by default
-- A bar above the editor that switches the connection and the database or schema of the tab
+- A bar above the editor that switches the connection, the database or schema and the isolation level of the tab
 
 **Editor**
 - Highlighting, and completion of tables, columns, aliases, schemas and keywords from the connected database
@@ -28,6 +28,7 @@ One file, no installation. Windows only for now.
 
 **Results**
 - Rows appear while the query runs; millions of rows with little memory; cancel at any time
+- Two queries side by side, each with its own connection and results
 - Tabs that do not fit are in a menu at the end of the tab bar, with their connections
 - 500 rows per page: a plain `SELECT *` stops after the first pages, and more rows are read when you turn to them
 - Several results and messages per run, open transactions shown in the status bar
@@ -45,8 +46,10 @@ One file, no installation. Windows only for now.
 - Explorer with databases, schemas, tables, columns, views, procedures, functions, sequences and types, and their source
 - Right-click an object for "Script as" CREATE, DROP, SELECT, INSERT, UPDATE or DELETE, and "Execute…" for routines
 - "Design…" and "New Table…" edit the columns of a table and write the `ALTER TABLE` or `CREATE TABLE` script
+- "Compare Schema…" shows what differs between two databases, also of different engines; see below
 - "Generate Scripts…" writes one script for all or some objects of a database, in an order in which it runs
-- File tree, and Git with changed files, differences and commits, also for UTF-16 files saved by SSMS
+- A tree of the folders and SQL files, the files opened and saved last, and Git with changed files, differences and commits,
+  also for UTF-16 files saved by SSMS
 - The explorer, the files and Git can be used with the keyboard alone
 
 Not included: execution plans, SQL Server Agent, backup and other administration, and Git push and pull.
@@ -63,6 +66,7 @@ The PostgreSQL and MySQL tests need a server and create databases named `gsql_te
 
     GSQL_TEST_PG=127.0.0.1:5432 GSQL_TEST_PG_PASSWORD=... cargo test --test postgres -- --ignored
     GSQL_TEST_MYSQL=127.0.0.1:3306 GSQL_TEST_MYSQL_PASSWORD=... cargo test --test mysql -- --ignored
+    cargo test --test compare -- --ignored    # needs all of these variables
 
 The Oracle tests create objects named `GSQL_TEST_*` in the user's own schema and drop them again:
 
@@ -133,6 +137,21 @@ calls a function that GSql does not know, because stopping could undo changes. A
 "Export" writes the shown result to CSV (UTF-8, commas) or Excel, including changes that are not saved yet. Numbers of
 more than 15 digits become text in Excel, which would otherwise round them.
 
+## Comparing schemas
+
+**Compare Schemas** (Ctrl+Alt+D, the button in the title bar, or the menu of a database in the explorer) puts two databases
+or schemas side by side and lists what is only on one side or differs: tables with their columns, keys, indexes, foreign
+keys, checks and triggers, and the sources of views, routines and other objects. It only reads. Names that the server gives
+to constraints and the order of columns do not count. Between different engines, types and defaults are compared by what
+they mean, so `NUMBER(10)` in Oracle is the same as `int` in SQL Server; what has no exact counterpart is marked with ≈ and
+is not a difference. Checks are shown but not compared then, and views, routines and triggers only have to exist on both
+sides. Comparing Oracle has not been tested yet.
+
+"Change Script" below the list shows two scripts for the selected object, side by side: one changes the left database to
+match the right one, the other the right to match the left, each in the language of its own database. Nothing runs by
+itself. "Open in Tab" puts a script into a new query on the database that it changes. What cannot be translated between
+engines, and what deletes data, is marked with a comment, so read a script before you run it.
+
 ## Git
 
 The Git panel lists the changes of the repository that contains the folder opened under Files. A click shows the
@@ -163,13 +182,17 @@ branches, discarding changes and resolving conflicts are left to other tools.
 | Ctrl+Shift+U / Ctrl+Shift+L | Upper / lower case |
 | Ctrl+Space / Ctrl+Shift+R | Show suggestions / reload metadata |
 | Ctrl+F2 / F2 / Shift+F2 | Toggle / next / previous bookmark |
+| Ctrl+Alt+N | Split: a new query next to this one; again: back to one. Right-click a tab to show that one beside |
+| F6 | To the other side of the split |
 | Middle click on a tab | Close it; asks first when it has unsaved changes |
 | F8 / Ctrl+Alt+F / Ctrl+Alt+G / Ctrl+Alt+H | Explorer / files / Git / history |
+| Ctrl+Alt+D, then F5 | Show or hide the schema comparison, compare |
 | Space / Enter / Ctrl+Enter in the Git panel | Include the file / show its changes / commit |
 | Ctrl+Alt+C / Ctrl+Alt+L | Connect / sidebar |
 
 In the explorer and the file tree, Up, Down, Page Up, Page Down, Home and End move, Right and Left open and close, Enter
-inserts the name or opens the file, and Escape returns to the editor.
+inserts the name or opens the file, and Escape returns to the editor. Ctrl+Alt+F
+again switches between the folder and the recent files.
 
 A click in the history shows the query in one shared tab; a double-click opens it in a tab of its own.
 
@@ -186,6 +209,8 @@ passwords go to Windows Credential Manager.
 - `src/db`: engine-neutral session protocol, one session and one set of metadata queries per engine, compact result storage
 - `src/complete.rs`: what to suggest at the cursor, without UI
 - `src/edit.rs`: which table a result comes from, and the statements that store a change, without UI
+- `src/db/structure.rs`, `src/db/compare.rs`, `src/db/sync.rs`: reading and comparing the structure of databases, and the
+  scripts that make them the same
 - `src/export.rs`: CSV and Excel files
 - `src/git.rs`: status, diff and commit through the `git` program
 - `src/store.rs`: SQLite file with history, tabs, bookmarks and connections

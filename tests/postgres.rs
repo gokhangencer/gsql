@@ -318,9 +318,47 @@ fn scripts_recreate_a_database_and_designs_change_tables() {
         let again = script(&names[1], true);
         assert_eq!(b.run(&again).errors, Vec::<String>::new(), "{again}");
         assert_eq!(script(&names[1], false), first);
+
+        // The left one has the table of the designer in addition.
+        let other = Catalog::new(options());
+        let compare = || common::differences((&catalog, &names[0], None), (&other, &names[1], None));
+        assert_eq!(compare(), ["Animal 2 OnlyLeft"]);
+        let changed = b.run(
+            r#"alter table app."Animal" alter part type bigint, alter mood drop default, add extra int;
+             create index extra on app."Animal" (extra desc); alter table keeper alter name type varchar(20);
+             create function feed(a text, b int) returns int language sql as 'select b'; drop materialized view stored;"#,
+        );
+        assert_eq!(changed.errors, Vec::<String>::new());
+        assert_eq!(compare(), [
+            "Animal Different",
+            "  part integer | part bigint",
+            "  mood DEFAULT 'happy'::app.mood | mood",
+            "   | extra integer NULL",
+            "   | extra INDEX (extra DESC)",
+            "Animal 2 OnlyLeft",
+            "keeper Different",
+            "  name text COLLATE \"C\" | name character varying(20)",
+            "stored OnlyLeft",
+            "feed(a text, b integer) OnlyRight",
+        ]);
+        // The scripts undo the changes.
+        assert_eq!(common::synchronize((&catalog, &names[0], None), (&other, &names[1], None), &mut b), Vec::<String>::new());
+        assert_eq!(compare(), Vec::<String>::new());
+        // One schema is compared with one of another name.
+        let schemas = b.run("create schema one; create schema two; create table one.t (id int); create table two.t (id int);
+             create view one.v as select id from one.t; create view two.v as select id from two.t;");
+        assert_eq!(schemas.errors, Vec::<String>::new());
+        let one = common::differences((&other, &names[1], Some("one")), (&other, &names[1], Some("two")));
+        assert_eq!(one, Vec::<String>::new());
     });
     for db in &names {
         assert_eq!(c.run(&format!("drop database {db} with (force)")).errors, Vec::<String>::new());
     }
     result.unwrap();
+}
+
+#[test]
+#[ignore = "needs GSQL_TEST_PG"]
+fn changes_the_isolation_level() {
+    connect().check_isolation();
 }

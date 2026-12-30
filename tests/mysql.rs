@@ -234,6 +234,23 @@ fn scripts_recreate_a_database_and_designs_change_tables() {
             let again = script(to, true);
             assert_eq!(b.run(&again).errors, Vec::<String>::new(), "{again}");
             assert_eq!(script(to, false), first);
+            let compare = || common::differences((&catalog, from, None), (&catalog, to, None));
+            assert_eq!(compare(), Vec::<String>::new());
+            let changed = b.run(
+                "alter table animal modify price decimal(9,3) not null default 1.5, drop key name, add key name (name(5));
+                 create or replace view b_first as select id, zoo from animal; drop function tax;",
+            );
+            assert_eq!(changed.errors, Vec::<String>::new());
+            assert_eq!(compare(), [
+                "animal Different",
+                "  price decimal(9,2) | price decimal(9,3)",
+                "  name (name) | name (name(5))",
+                "b_first Different",
+                "tax OnlyLeft",
+            ]);
+            // The scripts undo the changes.
+            assert_eq!(common::synchronize((&catalog, from, None), (&catalog, to, None), b), Vec::<String>::new());
+            assert_eq!(compare(), Vec::<String>::new());
             let find = |name: &str| block_on(catalog.objects(from)).unwrap().into_iter().find(|o| &*o.name == name).unwrap();
             let parameters = block_on(catalog.parameters(from, &find("feed"))).unwrap();
             let parameters: Vec<_> = parameters.iter().map(|p| (&*p.name, &*p.ty, p.output)).collect();
@@ -280,4 +297,10 @@ fn scripts_recreate_a_database_and_designs_change_tables() {
         assert_eq!((now.columns.len(), &*now.columns[1].default, &*now.columns[1].comment), (6, "'it\\'s'", "It's \\"));
         assert_eq!(a.run("select `nick name` from beast").sets[0].cell(0, 0), Some("it's"));
     });
+}
+
+#[test]
+#[ignore = "needs GSQL_TEST_MYSQL"]
+fn changes_the_isolation_level() {
+    connect().check_isolation();
 }

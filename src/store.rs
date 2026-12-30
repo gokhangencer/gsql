@@ -71,6 +71,9 @@ impl SavedConnection {
     }
 }
 
+/// Opened and saved files that are remembered.
+const RECENT_FILES: usize = 50;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY,
@@ -116,6 +119,8 @@ CREATE TABLE IF NOT EXISTS connections (
 );
 -- Outlives the tab, so a file opened again later has its bookmarks.
 CREATE TABLE IF NOT EXISTS file_bookmarks (path TEXT PRIMARY KEY COLLATE NOCASE, lines TEXT NOT NULL);
+-- The files opened or saved last; the highest rowid is the newest.
+CREATE TABLE IF NOT EXISTS recent_files (path TEXT PRIMARY KEY COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -267,6 +272,32 @@ impl Store {
             .query_row("SELECT lines FROM file_bookmarks WHERE path = ?1", [path], |r| r.get(0))
             .optional()?;
         Ok(split(&lines.unwrap_or_default()))
+    }
+
+    /// Puts the file at the top of the recent ones and forgets the oldest above the limit.
+    pub fn add_recent_file(&self, path: &str) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO recent_files (rowid, path) SELECT coalesce(max(rowid), 0) + 1, ?1 FROM recent_files",
+            [path],
+        )?;
+        tx.execute(
+            "DELETE FROM recent_files WHERE rowid NOT IN (SELECT rowid FROM recent_files ORDER BY rowid DESC LIMIT ?1)",
+            [RECENT_FILES as i64],
+        )?;
+        tx.commit()
+    }
+
+    /// Last used first.
+    pub fn recent_files(&self) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT path FROM recent_files ORDER BY rowid DESC")?;
+        stmt.query_map([], |r| r.get(0))?.collect()
+    }
+
+    pub fn delete_recent_file(&self, path: &str) -> Result<()> {
+        self.db().execute("DELETE FROM recent_files WHERE path = ?1", [path]).map(drop)
     }
 
     /// Updates a connection that has an id. Without one, inserts or updates by engine, server, database and user,
@@ -450,6 +481,20 @@ mod tests {
         assert_eq!(s.file_bookmarks(r"c:\A.sql").unwrap(), [3, 4]);
         s.save_file_bookmarks(r"C:\a.sql", &[]).unwrap();
         assert!(s.file_bookmarks(r"C:\a.sql").unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_files_are_unique_ordered_and_limited() {
+        let s = Store::in_memory().unwrap();
+        for ix in 0..60 {
+            s.add_recent_file(&format!(r"C:\{ix}.sql")).unwrap();
+        }
+        s.add_recent_file(r"C:\30.SQL").unwrap();
+        let files = s.recent_files().unwrap();
+        assert_eq!(files.len(), RECENT_FILES);
+        assert_eq!(files[..3], [r"C:\30.SQL", r"C:\59.sql", r"C:\58.sql"]);
+        s.delete_recent_file(r"C:\59.sql").unwrap();
+        assert_eq!(s.recent_files().unwrap()[1], r"C:\58.sql");
     }
 
     #[test]

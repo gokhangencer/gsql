@@ -1,6 +1,6 @@
 //! One query window: an editor, its own database session and the results of the last run.
 
-use std::{cell::RefCell, collections::HashMap, ops::Range, path::PathBuf, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, ops::Range, path::PathBuf, rc::Rc, time::Duration};
 
 use futures::{StreamExt, channel::mpsc::Receiver};
 use gpui::{prelude::*, *};
@@ -29,7 +29,7 @@ use super::{
     text_ops,
 };
 use crate::{
-    db::{self, ConnectOptions, Engine, Event, MessageKind, Opened, Outcome, ResultSet, Session},
+    db::{self, ConnectOptions, Engine, Event, MessageKind, Opened, Outcome, ResultSet, Session, isolation::Isolation},
     edit::{self, Target},
     export,
     store::HistoryEntry,
@@ -130,6 +130,12 @@ pub struct QueryTab {
     run: Option<Run>,
     /// The session is changing its database for the user, which is not a run of theirs.
     switching: bool,
+    /// The level of the session, once it is known.
+    isolation: Option<Isolation>,
+    /// The level that the user chose in the bar, which a new session on the same server gets again.
+    wanted_isolation: Option<Isolation>,
+    /// Statements about the level that the session has not finished yet. They come before any run.
+    asked: VecDeque<Asked>,
     pub(super) origin: Origin,
     /// Result rows being stored, and their statements.
     pub(super) saving: Option<(Vec<usize>, String)>,
@@ -144,6 +150,14 @@ pub struct QueryTab {
     split: Entity<ResizableState>,
     events: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A statement about the isolation level, which is not a run of the user.
+struct Asked {
+    /// The level that it sets; `None` when it only reads.
+    level: Option<Isolation>,
+    answer: ResultSet,
+    error: Option<String>,
 }
 
 impl EventEmitter<TabEvent> for QueryTab {}
@@ -195,6 +209,9 @@ impl QueryTab {
             session: None,
             run: None,
             switching: false,
+            isolation: None,
+            wanted_isolation: None,
+            asked: VecDeque::new(),
             origin: Origin::default(),
             saving: None,
             exporting: None,
@@ -228,6 +245,12 @@ impl QueryTab {
         self.options.as_ref().map_or("", |o| o.server.as_str())
     }
 
+    /// Whether the keyboard is in the text or in a result.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.editor.focus_handle(cx).contains_focused(window, cx)
+            || self.results.iter().any(|grid| grid.focus_handle(cx).contains_focused(window, cx))
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
         self.editor.update(cx, |editor, cx| editor.focus(window, cx));
     }
@@ -252,6 +275,10 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) {
         self.disconnect(cx);
+        let is_same = |old: &ConnectOptions| (old.engine, &old.server, &old.auth) == (options.engine, &options.server, &options.auth);
+        if !self.options.as_ref().is_some_and(is_same) {
+            self.wanted_isolation = None;
+        }
         *self.completion.borrow_mut() = CompletionSource::default();
         self.database = options.database.clone();
         self.options = Some(options);
@@ -288,6 +315,69 @@ impl QueryTab {
         cx.notify();
     }
 
+    /// The level in use, or the one that a new session will have.
+    pub fn isolation(&self) -> Isolation {
+        self.isolation.or(self.wanted_isolation).unwrap_or(Isolation::default_of(self.engine()))
+    }
+
+    #[cfg(test)]
+    pub fn knows_isolation(&self) -> bool {
+        self.isolation.is_some() && self.asked.is_empty()
+    }
+
+    /// Changes the level for the rest of the session.
+    pub fn set_isolation(&mut self, level: Isolation, cx: &mut Context<Self>) {
+        self.wanted_isolation = Some(level);
+        if self.link == Link::Online && !self.switching && !self.is_running() {
+            self.ask(Some(level));
+        }
+        cx.notify();
+    }
+
+    /// Sets the level, or asks the server for it.
+    fn ask(&mut self, level: Option<Isolation>) {
+        let engine = self.engine();
+        let sql = match level {
+            Some(level) => Some(level.statement(engine)),
+            None => Isolation::query(engine).map(String::from),
+        };
+        match (&mut self.session, sql) {
+            (Some(session), Some(sql)) => {
+                session.run(sql, 1);
+                self.asked.push_back(Asked { level, answer: ResultSet::default(), error: None });
+            }
+            _ => self.isolation = Some(Isolation::default_of(engine)),
+        }
+    }
+
+    /// Handles what belongs to a statement about the level and gives back the rest.
+    fn on_answer(&mut self, event: Event, cx: &mut Context<Self>) -> Option<Event> {
+        let asked = self.asked.front_mut()?;
+        match event {
+            Event::ResultStarted(columns) => asked.answer = ResultSet::new(columns),
+            Event::Rows(chunk) => drop(asked.answer.append(chunk, MEMORY_LIMIT)),
+            Event::Message { kind: MessageKind::Error, text } => drop(asked.error.get_or_insert(text)),
+            Event::Message { .. } | Event::RowsAffected(_) => {}
+            Event::Finished { outcome, .. } => {
+                let asked = self.asked.pop_front()?;
+                match asked.level {
+                    Some(level) if outcome == Outcome::Success => self.isolation = Some(level),
+                    Some(_) => {
+                        self.wanted_isolation = None;
+                        if let Some(error) = asked.error {
+                            self.problem(error, cx);
+                        }
+                        self.ask(None);
+                    }
+                    // Without an answer the level that was known stays.
+                    None => self.isolation = Isolation::read(self.engine(), &asked.answer).or(self.isolation),
+                }
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
     /// Closes the session. A running query is recorded first so its text is never lost.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.finish_run("cancelled", Duration::ZERO, cx);
@@ -295,6 +385,8 @@ impl QueryTab {
         self.events = None;
         self.session = None;
         self.switching = false;
+        self.isolation = None;
+        self.asked.clear();
         self.saving = None;
         self.link = Link::Offline;
         self.transaction = false;
@@ -517,6 +609,13 @@ impl QueryTab {
     }
 
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let event = if self.asked.is_empty() {
+            event
+        } else {
+            let Some(event) = self.on_answer(event, cx) else { return cx.notify() };
+            // Not for a run, whose events come later.
+            event
+        };
         let event = if self.run.as_ref().is_some_and(|run| run.reload.is_some()) {
             let Some(event) = self.on_reload_event(event, window, cx) else { return cx.notify() };
             event
@@ -528,6 +627,7 @@ impl QueryTab {
                 self.link = Link::Online;
                 (self.database, self.spid, self.version) = (database, spid, version);
                 self.completion.borrow_mut().database = self.database.clone();
+                self.ask(self.wanted_isolation);
                 cx.emit(TabEvent::Connected);
                 if let Some((sql, first_line)) = self.pending.take() {
                     self.start(sql, first_line, cx);
@@ -630,8 +730,24 @@ impl QueryTab {
                 cx.emit(TabEvent::Changed);
             }
             Event::Transaction(open) => self.transaction = open,
-            Event::Finished { .. } if self.switching => self.switching = false,
-            Event::Finished { outcome, elapsed } => self.on_finished(outcome, elapsed, cx),
+            Event::Finished { .. } if self.switching => {
+                self.switching = false;
+                if let Some(level) = self.wanted_isolation.filter(|level| self.isolation != Some(*level)) {
+                    self.ask(Some(level));
+                }
+            }
+            Event::Finished { outcome, elapsed } => {
+                let script = self.run.as_ref().map(|run| run.sql.clone()).filter(|sql| Isolation::is_mentioned(sql));
+                self.on_finished(outcome, elapsed, cx);
+                if let Some(script) = script {
+                    // From now on it is the script that decides.
+                    self.wanted_isolation = None;
+                    match Isolation::query(self.engine()) {
+                        Some(_) => self.ask(None),
+                        None => self.isolation = Isolation::in_script(self.engine(), &script).or(self.isolation),
+                    }
+                }
+            }
             Event::Saved(result) => self.on_saved(result, cx),
             Event::Disconnected(reason) => {
                 self.disconnect(cx);

@@ -159,28 +159,21 @@ fn read_postgres(id: i64) -> String {
     )
 }
 
-/// MySQL gives a constant default as plain text and an expression with escaped quotes, MariaDB both as SQL.
 fn read_mysql(database: &str, object: &DbObject) -> String {
     let (db, table) = (mysql_catalog::literal(database), mysql_catalog::literal(&object.name));
     format!(
         "SELECT c.column_name, c.column_type, IF(c.is_nullable = 'YES', 1, 0), k.ordinal_position,
             IF(c.extra LIKE '%auto_increment%', 1, 0),
-            CASE WHEN c.column_default IS NULL THEN NULL
-                WHEN VERSION() LIKE '%MariaDB%' THEN NULLIF(c.column_default, 'NULL')
-                WHEN c.column_default LIKE 'CURRENT_TIMESTAMP%' AND c.data_type IN ('timestamp', 'datetime') THEN c.column_default
-                WHEN c.extra LIKE '%DEFAULT_GENERATED%' THEN CONCAT('(', REPLACE(c.column_default, CONCAT(CHAR(92), ''''), ''''), ')')
-                WHEN c.data_type = 'bit' OR c.numeric_precision IS NOT NULL THEN c.column_default
-                ELSE QUOTE(c.column_default) END,
+            {},
             c.column_comment, IF(COALESCE(c.generation_expression, '') <> '', 1, 0),
-            CONCAT_WS(' ',
-                IF(c.collation_name <> t.table_collation, CONCAT('COLLATE ', c.collation_name), NULL),
-                IF(c.extra LIKE '%on update%', SUBSTRING(c.extra, LOCATE('on update', LOWER(c.extra))), NULL),
-                IF(c.extra LIKE '%INVISIBLE%', 'INVISIBLE', NULL))
+            {}
          FROM information_schema.columns AS c
          JOIN information_schema.tables AS t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
          LEFT JOIN information_schema.key_column_usage AS k ON k.table_schema = c.table_schema AND k.table_name = c.table_name
             AND k.column_name = c.column_name AND k.constraint_name = 'PRIMARY'
-         WHERE c.table_schema = {db} AND c.table_name = {table} ORDER BY c.ordinal_position"
+         WHERE c.table_schema = {db} AND c.table_name = {table} ORDER BY c.ordinal_position",
+        mysql_catalog::DEFAULT,
+        mysql_catalog::EXTRA
     )
 }
 

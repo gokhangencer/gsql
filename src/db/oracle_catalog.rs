@@ -160,6 +160,28 @@ pub fn table(object: &DbObject, parts: &[Row]) -> Piece {
     piece
 }
 
+/// Queries for the kind, the name and the source of all objects but tables. A source can have several rows.
+/// The text of a view is a LONG, which no expression can contain.
+pub fn sources(schema: &str) -> [String; 4] {
+    let owner = literal(schema);
+    [
+        format!(
+            "SELECT type, name, text FROM all_source WHERE owner = {owner} AND type IN
+                ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TYPE', 'TYPE BODY') ORDER BY name, type, line"
+        ),
+        format!("SELECT 'VIEW', view_name, text FROM all_views WHERE owner = {owner}"),
+        format!(
+            "SELECT 'SEQUENCE', sequence_name, 'INCREMENT BY ' || increment_by || ' MINVALUE ' || min_value || ' MAXVALUE '
+                || max_value || ' CACHE ' || cache_size || CASE cycle_flag WHEN 'Y' THEN ' CYCLE' END
+             FROM all_sequences WHERE sequence_owner = {owner}"
+        ),
+        format!(
+            "SELECT 'SYNONYM', synonym_name, 'FOR ' || table_owner || '.' || table_name || NVL2(db_link, '@' || db_link, '')
+             FROM all_synonyms WHERE owner = {owner}"
+        ),
+    ]
+}
+
 pub fn parameters(schema: &str, object: &DbObject) -> String {
     format!(
         "SELECT argument_name, data_type, CASE in_out WHEN 'IN' THEN 0 ELSE 1 END FROM all_arguments

@@ -2,6 +2,7 @@
 
 mod bookmarks;
 mod catalog;
+mod compare_view;
 mod completion;
 mod connect;
 mod designer;
@@ -29,15 +30,16 @@ use std::{
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, IconName, Sizable as _, ThemeMode, TitleBar, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, ThemeMode, TitleBar, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex, h_resizable,
     input::{Input, InputEvent, InputState},
     notification::Notification,
     resizable_panel,
     scroll::ScrollableElement as _,
+    spinner::Spinner,
     status_bar::StatusBar,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
@@ -53,6 +55,7 @@ use crate::{
     secrets,
     store::{HistoryEntry, SavedConnection, SavedTab, Store},
 };
+use compare_view::{CompareEvent, CompareView};
 use completion::CompletionSource;
 use connect::{ConnectForm, ConnectRequest, saved_options};
 use engine_icon::engine_icon;
@@ -68,6 +71,9 @@ const PAUSE_HISTORY: &str = "pause_history";
 const THEME: &str = "theme";
 const PREVIEW_TITLE: &str = "History";
 const FOLDER: &str = "folder";
+/// Position of the tab in the other pane and the side of it, such as `2 left`; empty without a split.
+const SPLIT: &str = "split";
+const SHOW_RECENT: &str = "show_recent_files";
 /// Files above this are refused; the editor would use several times their size.
 const FILE_LIMIT: u64 = 50 << 20;
 
@@ -101,6 +107,11 @@ pub struct Workspace {
     store: Arc<Store>,
     pub tabs: Vec<Entity<QueryTab>>,
     pub active: usize,
+    /// Shown next to the active tab. Shortcuts and the bar are always about the active one.
+    pub other: Option<Entity<QueryTab>>,
+    other_on_left: bool,
+    /// The open menu of a tab. No tooltip may cover it.
+    tab_menu: Option<EntityId>,
     tab_scroll: ScrollHandle,
     closed: Vec<SavedTab>,
     /// Reused by single clicks in the history until it is edited or double-clicked.
@@ -118,6 +129,10 @@ pub struct Workspace {
     /// Shown in place of the active tab.
     pub diff: Option<Entity<DiffView>>,
     diff_subscription: Option<Subscription>,
+    /// Kept while a query is shown in place of it, until it is closed.
+    pub compare: Option<Entity<CompareView>>,
+    pub show_compare: bool,
+    compare_subscriptions: Vec<Subscription>,
     sidebar: Sidebar,
     show_sidebar: bool,
     next_number: usize,
@@ -139,7 +154,10 @@ impl Workspace {
         let connections = store.connections().unwrap_or_default();
         let explorer = cx.new(|cx| Explorer::new(connections.clone(), window, cx));
         let folder = store.setting(FOLDER).ok().flatten().filter(|f| !f.is_empty()).map(PathBuf::from);
-        let file_tree = cx.new(|cx| FileTree::new(folder.clone(), window, cx));
+        let file_tree = cx.new(|cx| {
+            let show_recent = store.setting(SHOW_RECENT).ok().flatten().as_deref() == Some("1");
+            FileTree::new(folder.clone(), recent_files(&store), show_recent, window, cx)
+        });
         let git = cx.new(|cx| GitPanel::new(folder, window, cx));
         let mut subscriptions = vec![cx.subscribe(&history_search, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -150,6 +168,14 @@ impl Workspace {
         subscriptions.push(cx.subscribe_in(&file_tree, window, |this, _, event, window, cx| match event {
             FileTreeEvent::Leave => this.focus_editor(window, cx),
             FileTreeEvent::Open(path) => this.open_path(path.clone(), window, cx),
+            FileTreeEvent::OpenRecent(path) => drop(this.open_file(path.clone(), window, cx)),
+            FileTreeEvent::ViewChanged(recent) => {
+                let _ = this.store.set_setting(SHOW_RECENT, if *recent { "1" } else { "0" });
+            }
+            FileTreeEvent::ForgetRecent(path) => {
+                let _ = this.store.delete_recent_file(&path.to_string_lossy());
+                this.show_recent_files(cx);
+            }
             FileTreeEvent::RootChanged(root) => {
                 let root = root.as_deref().unwrap_or(Path::new(""));
                 let _ = this.store.set_setting(FOLDER, &root.to_string_lossy());
@@ -183,6 +209,9 @@ impl Workspace {
             tabs: Vec::new(),
             tab_scroll: ScrollHandle::new(),
             active: 0,
+            other: None,
+            other_on_left: false,
+            tab_menu: None,
             closed: Vec::new(),
             preview: None,
             history: Vec::new(),
@@ -194,6 +223,9 @@ impl Workspace {
             git,
             diff: None,
             diff_subscription: None,
+            compare: None,
+            show_compare: false,
+            compare_subscriptions: Vec::new(),
             sidebar: Sidebar::Explorer,
             show_sidebar: true,
             next_number: 1,
@@ -224,6 +256,12 @@ impl Workspace {
             self.new_query("", window, cx);
         }
         self.activate(active.min(self.tabs.len() - 1), window, cx);
+        let split = self.store.setting(SPLIT).ok().flatten().unwrap_or_default();
+        if let Some((ix, side)) = split.split_once(' ') {
+            let other = ix.parse().ok().and_then(|ix: usize| self.tabs.get(ix)).cloned();
+            self.other = other.filter(|tab| self.active_tab() != Some(tab));
+            self.other_on_left = side == "left";
+        }
     }
 
     fn restore_tab(&mut self, saved: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -342,14 +380,97 @@ impl Workspace {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab that is already in sight stays where it is, only the keyboard goes there.
+        if self.other.is_some() && self.other.as_ref() == self.tabs.get(ix) {
+            self.other = self.active_tab().cloned();
+            self.other_on_left = !self.other_on_left;
+        }
         self.active = ix;
         self.tab_scroll.scroll_to_item(ix);
         self.diff = None;
+        self.show_compare = false;
         if let Some(tab) = self.active_tab() {
             tab.read(cx).editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Shows a tab next to the active one, or in the other pane when there are two already.
+    fn show_beside(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.other.is_some() {
+            self.to_other_pane(window, cx);
+        } else if ix != self.active {
+            self.other = self.active_tab().cloned();
+            self.other_on_left = true;
+        }
+        self.activate(ix, window, cx);
+    }
+
+    /// Puts a new query on the right of the active tab, or goes back to one pane.
+    fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.other.take().is_some() {
+            return self.activate(self.active, window, cx);
+        }
+        let left = self.active_tab().cloned();
+        self.new_query("", window, cx);
+        self.other = left;
+        self.other_on_left = true;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn to_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.other.as_ref().and_then(|other| self.tabs.iter().position(|t| t == other)) {
+            self.activate(ix, window, cx);
+        }
+    }
+
+    /// The two tabs side by side, each under a line that says what it is and where it runs.
+    fn render_panes(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (active, other) = (self.active_tab()?, self.other.as_ref()?);
+        let panes = if self.other_on_left { [other, active] } else { [active, other] };
+        let panes = panes.map(|entity| {
+            let is_active = entity == active;
+            let tab = entity.read(cx);
+            let saved = self.connection_of(tab);
+            let engine = tab.options.as_ref().map(|o| o.engine).or(saved.map(|c| c.engine));
+            let place = [saved.map_or("", |c| c.title()), &tab.database];
+            let place = place.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+            let color = saved.and_then(|c| palette::tag(c.color, cx));
+            let theme = cx.theme();
+            let head = h_flex()
+                .flex_shrink_0()
+                .h(px(26.))
+                .px_2()
+                .gap_2()
+                .text_sm()
+                .border_b_2()
+                .border_color(if is_active { theme.primary } else { theme.border })
+                .children(color.map(|color| div().size(px(8.)).flex_shrink_0().rounded_full().bg(color)))
+                .children(tab_icon(tab, engine))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .when(!is_active, |d| d.text_color(theme.muted_foreground))
+                        .child(format!("{}{}", tab.title, if tab.dirty && tab.path.is_some() { " •" } else { "" })),
+                )
+                .child(div().min_w_0().flex_1().truncate().text_color(theme.muted_foreground).child(place));
+            let pane = entity.clone();
+            v_flex()
+                .size_full()
+                .debug_selector(move || if is_active { "active-pane" } else { "other-pane" }.into())
+                // Before the click arrives, so that what it does is about this tab.
+                .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                    if this.other.as_ref() == Some(&pane) {
+                        this.to_other_pane(window, cx);
+                    }
+                }))
+                .child(head)
+                .child(div().flex_1().min_h_0().child(entity.clone()))
+        });
+        let split = h_resizable("panes");
+        Some(panes.into_iter().fold(split, |split, pane| split.child(resizable_panel().child(pane))))
     }
 
     fn on_tab_event(
@@ -464,6 +585,11 @@ impl Workspace {
                     });
                 }
             }
+            ExplorerEvent::Compare { connection, database } => {
+                // A new comparison, whatever the last one was about.
+                self.compare = None;
+                self.open_compare(Some((connection.id, database.clone())), window, cx);
+            }
             ExplorerEvent::Leave => self.focus_editor(window, cx),
             ExplorerEvent::Problem(message) => self.report(message.clone(), window, cx),
         }
@@ -477,6 +603,11 @@ impl Workspace {
 
     /// Shows a panel; a tree also takes the keyboard.
     fn show_sidebar(&mut self, sidebar: Sidebar, window: &mut Window, cx: &mut Context<Self>) {
+        let has_keyboard = self.show_sidebar && self.file_tree.read(cx).focus.is_focused(window);
+        if sidebar == Sidebar::Files && self.sidebar == Sidebar::Files && has_keyboard {
+            // The same keys again switch between the folder and the recent files.
+            self.file_tree.update(cx, |tree, cx| tree.toggle_view(cx));
+        }
         self.show_sidebar = true;
         self.select_sidebar(sidebar, cx);
         match sidebar {
@@ -509,6 +640,7 @@ impl Workspace {
                     }
                 }));
                 self.diff = Some(diff);
+                self.show_compare = false;
             }
             GitEvent::Refreshed => {
                 let Some(diff) = self.diff.clone() else { return };
@@ -555,10 +687,66 @@ impl Workspace {
         cx.notify();
     }
 
+    fn shown_compare(&self) -> Option<Entity<CompareView>> {
+        self.compare.clone().filter(|_| self.show_compare)
+    }
+
+    /// Shows the comparison in place of the query. A new one starts with `left`, a connection and its database.
+    fn open_compare(&mut self, left: Option<(i64, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        let connections = self.connections.clone();
+        let view = self.compare.get_or_insert_with(|| cx.new(|cx| CompareView::new(connections.clone(), window, cx))).clone();
+        let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            CompareEvent::Leave => this.hide_compare(window, cx),
+            CompareEvent::Script(saved, script) => this.use_connection(saved.clone(), script, false, window, cx),
+            CompareEvent::Connect(saved) => drop(this.open_connect(Some(saved.clone()), window, cx)),
+        });
+        view.update(cx, |view, cx| {
+            view.set_connections(connections, window, cx);
+            view.focus.focus(window, cx);
+        });
+        // Its tab shows the names and whether it is at work.
+        self.compare_subscriptions = vec![events, cx.observe(&view, |_, _, cx| cx.notify())];
+        self.diff = None;
+        self.show_compare = true;
+        self.tab_scroll.scroll_to_item(self.tabs.len());
+        cx.notify();
+        if let Some((id, database)) = left.filter(|_| view.read(cx).is_blank()) {
+            let database = Some(database).filter(|d| !d.is_empty());
+            view.update(cx, |view, cx| view.pick_connection(0, id, database, window, cx));
+        }
+    }
+
+    fn hide_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_compare = false;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    fn close_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.compare, self.compare_subscriptions) = (None, Vec::new());
+        if std::mem::take(&mut self.show_compare) {
+            self.activate(self.active, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_compare {
+            self.hide_compare(window, cx);
+        } else {
+            let current = self.active_tab().map(|t| t.read(cx));
+            let left = current.and_then(|t| Some((t.connection_id?, t.database.clone())));
+            self.open_compare(left, window, cx);
+        }
+    }
+
     fn run_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Never run a query that is hidden behind a diff.
         if self.diff.is_some() {
             return self.close_diff(window, cx);
+        }
+        if let Some(compare) = self.shown_compare() {
+            return compare.update(cx, |compare, cx| compare.compare(cx));
         }
         self.with_tab(cx, |tab, cx| tab.run(window, cx));
     }
@@ -575,16 +763,25 @@ impl Workspace {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.autosave = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTOSAVE_DELAY).await;
-            let Ok((store, tabs)) = this.update(cx, |this, cx| (this.store.clone(), this.snapshot(cx))) else {
-                return;
-            };
+            let state = this.update(cx, |this, cx| {
+                this.save_split();
+                (this.store.clone(), this.snapshot(cx))
+            });
+            let Ok((store, tabs)) = state else { return };
             // A failure here is retried by the next edit and reported when the window closes.
             let _ = cx.background_spawn(async move { store.save_tabs(&tabs) }).await;
         }));
     }
 
+    fn save_split(&self) {
+        let ix = self.other.as_ref().and_then(|other| self.tabs.iter().position(|t| t == other));
+        let side = if self.other_on_left { "left" } else { "right" };
+        let _ = self.store.set_setting(SPLIT, &ix.map_or(String::new(), |ix| format!("{ix} {side}")));
+    }
+
     pub fn save_now(&mut self, cx: &mut Context<Self>) -> rusqlite::Result<()> {
         self.autosave = None;
+        self.save_split();
         self.store.save_tabs(&self.snapshot(cx))
     }
 
@@ -665,6 +862,12 @@ impl Workspace {
             self.closed.push(saved);
         }
         self.tabs.remove(ix);
+        // Closing either of two panes leaves the other one.
+        if let Some(other) = self.other.take_if(|other| ix == self.active || other == tab) {
+            if let Some(ix) = self.tabs.iter().position(|t| *t == other) {
+                return self.activate(ix, window, cx);
+            }
+        }
         if self.tabs.is_empty() {
             self.active = 0;
             self.new_query("", window, cx);
@@ -682,8 +885,20 @@ impl Workspace {
     }
 
     fn step_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.tabs.len() as isize;
-        self.activate((self.active as isize + step).rem_euclid(count) as usize, window, cx);
+        // The comparison is behind the queries.
+        let count = self.tabs.len() + usize::from(self.compare.is_some());
+        let current = if self.show_compare { self.tabs.len() } else { self.active };
+        let next = (current as isize + step).rem_euclid(count as isize) as usize;
+        self.go_to_tab(next, window, cx);
+    }
+
+    /// By the position in the tab bar.
+    fn go_to_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.activate(ix, window, cx);
+        } else {
+            self.open_compare(None, window, cx);
+        }
     }
 
     fn open_connect(
@@ -784,6 +999,8 @@ impl Workspace {
             return;
         };
         let tab = if reuse {
+            // A comparison may be in front of it.
+            self.activate(self.active, window, cx);
             self.tabs[self.active].clone()
         } else {
             let title = format!("Query {}", self.next_number);
@@ -821,12 +1038,21 @@ impl Workspace {
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_file(path.clone(), window, cx) {
+            self.remember_file(&path, cx);
+        }
+    }
+
+    /// Whether the file is open now.
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(ix) = self.tabs.iter().position(|t| t.read(cx).path.as_ref() == Some(&path)) {
-            return self.activate(ix, window, cx);
+            self.activate(ix, window, cx);
+            return true;
         }
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > FILE_LIMIT) {
             let message = format!("{} is larger than {} MB.", path.display(), FILE_LIMIT >> 20);
-            return self.report(message, window, cx);
+            self.report(message, window, cx);
+            return false;
         }
         match files::read_script(&path) {
             Ok(text) => {
@@ -837,8 +1063,12 @@ impl Workspace {
                     tab.title = file_title(&path);
                     tab.path = Some(path);
                 });
+                true
             }
-            Err(e) => self.report(format!("{}: {e}", path.display()), window, cx),
+            Err(e) => {
+                self.report(format!("{}: {e}", path.display()), window, cx);
+                false
+            }
         }
     }
 
@@ -871,6 +1101,7 @@ impl Workspace {
         if let Err(e) = written {
             return self.report(format!("{} was not saved: {e}", path.display()), window, cx);
         }
+        self.remember_file(&path, cx);
         tab.update(cx, |tab, cx| {
             tab.title = file_title(&path);
             tab.path = Some(path);
@@ -887,6 +1118,19 @@ impl Workspace {
                 None => window.push_notification(Notification::success("Shortcuts updated"), cx),
             }
         }
+    }
+
+    /// Puts a file that was opened or saved at the top of the recent ones.
+    fn remember_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path != keymap::path() {
+            let _ = self.store.add_recent_file(&path.to_string_lossy());
+            self.show_recent_files(cx);
+        }
+    }
+
+    fn show_recent_files(&mut self, cx: &mut Context<Self>) {
+        let recent = recent_files(&self.store);
+        self.file_tree.update(cx, |tree, cx| tree.set_recent(recent, cx));
     }
 
     fn edit_keymap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -967,6 +1211,15 @@ impl Workspace {
                     ))
                 })
                 .child(div().flex_1())
+                .child(clickable(
+                    Button::new("compare-schemas")
+                        .ghost()
+                        .small()
+                        .icon(LucideIcon::GitCompareArrows)
+                        .tooltip("Compare schemas (Ctrl+Alt+D)")
+                        .selected(self.show_compare)
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_compare(w, cx))),
+                ))
                 .child(clickable(
                     Button::new("keymap")
                         .ghost()
@@ -1172,6 +1425,7 @@ impl Workspace {
             lines.push(("User", if user.is_empty() { "Windows Authentication".into() } else { user }));
         }
         let state = match tab.link {
+            Link::Online if tab.is_running() => "Running a query",
             Link::Online if tab.transaction => "Connected, open transaction",
             Link::Online => "Connected",
             Link::Connecting => "Connecting…",
@@ -1196,15 +1450,16 @@ impl Workspace {
             move |menu, _, cx| {
                 let Some(workspace) = this.upgrade() else { return menu };
                 let workspace = workspace.read(cx);
-                workspace.tabs.iter().enumerate().fold(menu.scrollable(true).max_h(px(480.)), |menu, (ix, entity)| {
+                let menu = workspace.tabs.iter().enumerate().fold(menu.scrollable(true).max_h(px(480.)), |menu, (ix, entity)| {
                     let tab = entity.read(cx);
                     let saved = workspace.connection_of(tab);
                     let engine = tab.options.as_ref().map(|o| o.engine).or(saved.map(|c| c.engine));
+                    let entity_of_icon = entity.downgrade();
                     let title = format!("{}{}", tab.title, if tab.dirty && tab.path.is_some() { " •" } else { "" });
                     let connection = saved.map_or(String::new(), |c| c.title().to_string());
                     let (this, entity) = (this.clone(), entity.clone());
                     // Not a check mark: the menu would scroll there at the first move of the mouse, under the pointer.
-                    let active = ix == workspace.active;
+                    let active = ix == workspace.active && !workspace.show_compare;
                     menu.item(
                         PopupMenuItem::element(move |_, cx| {
                             h_flex()
@@ -1214,7 +1469,9 @@ impl Workspace {
                                 // Room for the scroll bar.
                                 .pr_3()
                                 .when(active, |row| row.font_weight(FontWeight::BOLD))
-                                .child(div().w(px(16.)).flex_shrink_0().children(engine.map(|engine| engine_icon(engine).small())))
+                                .child(div().w(px(16.)).flex_shrink_0().children(
+                                    entity_of_icon.upgrade().and_then(|tab| tab_icon(tab.read(cx), engine)),
+                                ))
                                 .child(div().max_w(px(320.)).truncate().child(title.clone()))
                                 .child(div().flex_1())
                                 .child(div().text_sm().text_color(cx.theme().muted_foreground).child(connection.clone()))
@@ -1227,7 +1484,14 @@ impl Workspace {
                             });
                         }),
                     )
-                })
+                });
+                let Some(compare) = &workspace.compare else { return menu };
+                let this = this.clone();
+                menu.item(
+                    PopupMenuItem::new(compare.read(cx).title()).icon(Icon::new(LucideIcon::GitCompareArrows)).on_click(
+                        move |_, window, cx| drop(this.update(cx, |this, cx| this.open_compare(None, window, cx))),
+                    ),
+                )
             },
         )
     }
@@ -1245,7 +1509,7 @@ impl Workspace {
         });
         TabBar::new("query-tabs")
             .track_scroll(&self.tab_scroll)
-            .selected_index(self.active)
+            .selected_index(if self.show_compare { self.tabs.len() } else { self.active })
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let tab = tab.read(cx);
                 let mark = if tab.dirty && tab.path.is_some() { " •" } else { "" };
@@ -1253,9 +1517,41 @@ impl Workspace {
                 let engine = tab.options.as_ref().map(|o| o.engine).or(saved.map(|c| c.engine));
                 let color = saved.and_then(|c| palette::tag(c.color, cx));
                 let details = self.describe_tab(tab);
+                let title = format!("{}{mark}", tab.title);
+                let (this, entity) = (cx.weak_entity(), self.tabs[ix].clone());
                 Tab::new()
-                .label(format!("{}{mark}", tab.title))
-                .when_some(engine, |t, engine| t.prefix(div().pl_2().child(engine_icon(engine).small())))
+                .aria_label(title.clone())
+                .child(div().id(("tab-title", ix)).child(title).context_menu(move |menu, _, cx| {
+                    let opened = cx.entity();
+                    let _ = this.update(cx, |this, cx| {
+                        this.tab_menu = Some(opened.entity_id());
+                        cx.subscribe(&opened, |this, menu, _: &DismissEvent, cx| {
+                            if this.tab_menu == Some(menu.entity_id()) {
+                                this.tab_menu = None;
+                                cx.notify();
+                            }
+                        })
+                        .detach();
+                        cx.notify();
+                    });
+                    let item = |label: &'static str, action: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+                        let (this, entity) = (this.clone(), entity.clone());
+                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(ix) = this.tabs.iter().position(|tab| *tab == entity) {
+                                    action(this, ix, window, cx);
+                                }
+                            });
+                        })
+                    };
+                    menu.item(item("Show Side by Side", |this, ix, window, cx| match ix == this.active {
+                        true if this.other.is_none() => this.toggle_split(window, cx),
+                        true => {}
+                        false => this.show_beside(ix, window, cx),
+                    }))
+                    .item(item("Close", Self::close_tab))
+                }))
+                .when_some(tab_icon(tab, engine), |t, icon| t.prefix(div().pl_2().child(icon)))
                 // A stripe along the top edge, which leaves the layout of the tab alone.
                 .when_some(color, |t, color| {
                     t.shadow(vec![BoxShadow {
@@ -1266,7 +1562,7 @@ impl Workspace {
                         inset: true,
                     }])
                 })
-                .tooltip(move |window, cx| {
+                .when(self.tab_menu.is_none(), |t| t.tooltip(move |window, cx| {
                     let details = details.clone();
                     Tooltip::element(move |_, cx| {
                         let muted = cx.theme().muted_foreground;
@@ -1278,7 +1574,7 @@ impl Workspace {
                         }))
                     })
                     .build(window, cx)
-                })
+                }))
                 .suffix(
                     Button::new(("close-tab", ix)).ghost().xsmall().icon(LucideIcon::X).on_click(cx.listener(
                         move |this, _, w, cx| {
@@ -1293,6 +1589,28 @@ impl Workspace {
                     cx.listener(move |this, _, w, cx| this.close_tab(ix, w, cx)),
                 )
             }))
+            .children(self.compare.as_ref().map(|compare| {
+                let compare = compare.read(cx);
+                let icon = match compare.is_comparing() {
+                    true => Spinner::new().small().into_any_element(),
+                    false => Icon::new(LucideIcon::GitCompareArrows).small().into_any_element(),
+                };
+                Tab::new()
+                    .label(compare.title())
+                    .prefix(div().pl_2().child(icon))
+                    .suffix(
+                        div().debug_selector(|| "close-compare".into()).child(
+                            Button::new("close-compare").ghost().xsmall().icon(LucideIcon::X).on_click(cx.listener(
+                                |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.close_compare(w, cx);
+                                },
+                            )),
+                        ),
+                    )
+                    .debug_selector(|| "compare-tab".into())
+                    .on_mouse_down(MouseButton::Middle, cx.listener(|this, _, w, cx| this.close_compare(w, cx)))
+            }))
             .suffix(
                 h_flex().when(overflow, |row| row.child(self.render_tab_menu(cx))).child(
                     Button::new("new-tab")
@@ -1305,7 +1623,7 @@ impl Workspace {
                         })),
                 ),
             )
-            .on_click(cx.listener(|this, ix: &usize, w, cx| this.activate(*ix, w, cx)))
+            .on_click(cx.listener(|this, ix: &usize, w, cx| this.go_to_tab(*ix, w, cx)))
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1341,6 +1659,14 @@ impl Workspace {
     }
 }
 
+/// The logo of the engine, or a spinner while the tab is at work, which also tells when another tab is in front.
+fn tab_icon(tab: &QueryTab, engine: Option<Engine>) -> Option<AnyElement> {
+    if tab.is_running() || tab.link == Link::Connecting {
+        return Some(div().debug_selector(|| "tab-busy".into()).child(Spinner::new().small()).into_any_element());
+    }
+    engine.map(|engine| engine_icon(engine).small().into_any_element())
+}
+
 fn saved_tab(tab: &QueryTab, active: bool, cx: &App) -> SavedTab {
     SavedTab {
         title: tab.title.to_string(),
@@ -1352,6 +1678,10 @@ fn saved_tab(tab: &QueryTab, active: bool, cx: &App) -> SavedTab {
         active,
         bookmarks: tab.bookmarks.rows(),
     }
+}
+
+fn recent_files(store: &Store) -> Vec<PathBuf> {
+    store.recent_files().unwrap_or_default().into_iter().map(PathBuf::from).collect()
 }
 
 fn file_title(path: &Path) -> SharedString {
@@ -1393,14 +1723,25 @@ fn confirm(
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The keyboard can get into the other pane by itself, with Tab for example. F5 must run what the cursor is in.
+        let shows_query = self.diff.is_none() && !self.show_compare;
+        if let Some(other) = self.other.clone().filter(|other| shows_query && other.read(cx).has_focus(window, cx)) {
+            self.other = self.active_tab().cloned();
+            self.other_on_left = !self.other_on_left;
+            self.active = self.tabs.iter().position(|t| *t == other).unwrap_or(self.active);
+        }
         let center = v_flex()
             .size_full()
             .child(self.render_tabs(window, cx))
-            .map(|center| match &self.diff {
-                Some(diff) => center.child(div().flex_1().min_h_0().child(diff.clone())),
-                None => center
+            .map(|center| match (&self.diff, self.shown_compare()) {
+                (Some(diff), _) => center.child(div().flex_1().min_h_0().child(diff.clone())),
+                (_, Some(compare)) => center.child(div().flex_1().min_h_0().child(compare)),
+                _ => center
                     .child(self.render_target(window, cx))
-                    .child(div().flex_1().min_h_0().children(self.active_tab().cloned())),
+                    .child(div().flex_1().min_h_0().map(|area| match self.render_panes(cx) {
+                        Some(panes) => area.child(panes),
+                        None => area.children(self.active_tab().cloned()),
+                    })),
             });
         v_flex()
             .size_full()
@@ -1412,7 +1753,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewQuery, w, cx| {
                 this.new_query("", w, cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close_tab(this.active, w, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| match this.show_compare {
+                true => this.close_compare(w, cx),
+                false => this.close_tab(this.active, w, cx),
+            }))
             .on_action(cx.listener(|this, _: &ReopenTab, w, cx| this.reopen_tab(w, cx)))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| this.step_tab(1, w, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, w, cx| this.step_tab(-1, w, cx)))
@@ -1433,6 +1777,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowExplorer, w, cx| this.show_sidebar(Sidebar::Explorer, w, cx)))
             .on_action(cx.listener(|this, _: &ShowFiles, w, cx| this.show_sidebar(Sidebar::Files, w, cx)))
             .on_action(cx.listener(|this, _: &ShowGit, w, cx| this.show_sidebar(Sidebar::Git, w, cx)))
+            .on_action(cx.listener(|this, _: &CompareSchemas, w, cx| this.toggle_compare(w, cx)))
+            .on_action(cx.listener(|this, _: &SplitView, w, cx| this.toggle_split(w, cx)))
+            .on_action(cx.listener(|this, _: &OtherPane, w, cx| this.to_other_pane(w, cx)))
             .on_action(cx.listener(|this, _: &RefreshMetadata, _, cx| {
                 if let Some(tab) = this.active_tab() {
                     refresh_metadata(tab, cx);

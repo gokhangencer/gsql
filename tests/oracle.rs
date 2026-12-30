@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{Conn, open, row};
 use futures::executor::block_on;
+use gsql::db::structure::{Content, IndexKind};
 use gsql::db::{
     Auth, ConnectOptions, Engine, Event, Outcome,
     catalog::{Catalog, ObjectKind},
@@ -118,6 +119,7 @@ fn reads_metadata() {
         let source = catalog.definition(&schema, &p).await?;
         Ok::<_, String>((databases, t.kind, p.kind, columns, source))
     });
+    let structure = block_on(catalog.structure(&schema, None));
     let dropped = c.run(&format!("drop package {package}; drop table {table} purge;"));
     assert_eq!((made.errors, dropped.errors), (none(), none()));
     assert!(broken.errors[0].contains("compilation errors") && broken.errors[0].contains("line 2"), "{:?}", broken.errors);
@@ -130,6 +132,13 @@ fn reads_metadata() {
         ("NAME", "VARCHAR2(20 CHAR)", false, false),
         ("PRICE", "NUMBER(9,2)", true, false)
     ]);
+    let structure = structure.unwrap();
+    let content = |name: &str| &structure.objects.iter().find(|o| o.name == name).unwrap().content;
+    let Content::Table(read) = content(&table) else { panic!("{table} is no table") };
+    assert_eq!((read.columns.len(), read.indexes.len(), read.checks.len()), (3, 1, 0), "{read:?}");
+    assert_eq!((read.indexes[0].kind, &*read.indexes[0].columns[0].0), (IndexKind::Primary, "ID"));
+    let Content::Source(Some(body)) = content(&package) else { panic!("{package} has no source") };
+    assert!(body.to_lowercase().contains("package body"), "{body}");
     let source = source.unwrap();
     assert!(source.contains("PACKAGE BODY") && source.trim_end().ends_with("\n/"), "{source}");
 }

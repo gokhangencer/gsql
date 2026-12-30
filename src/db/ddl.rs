@@ -63,9 +63,15 @@ pub(super) type ById = HashMap<i64, Vec<Row>>;
 /// Servers limit the length of a statement, so many ids are asked for in parts.
 const IDS_PER_QUERY: usize = 500;
 
+const UNAVAILABLE: &str = ": the definition is encrypted or not visible to you.\n";
+
 /// Names a missing definition instead of leaving it out silently.
 pub(super) fn unavailable(name: &str) -> String {
-    format!("-- {name}: the definition is encrypted or not visible to you.\n")
+    format!("-- {name}{UNAVAILABLE}")
+}
+
+pub(super) fn is_unavailable(source: &str) -> bool {
+    source.starts_with("-- ") && source.lines().next().is_some_and(|line| UNAVAILABLE.trim_end().len() < line.len() && line.ends_with(UNAVAILABLE.trim_end()))
 }
 
 impl Catalog {
@@ -85,15 +91,19 @@ impl Catalog {
         Ok(found)
     }
 
+    pub(super) async fn pieces(&self, database: &str, objects: &[DbObject]) -> Result<Vec<Piece>, String> {
+        match self.engine {
+            Engine::SqlServer => mssql_ddl::pieces(self, database, objects).await,
+            Engine::Postgres => pg_ddl::pieces(self, database, objects).await,
+            Engine::MySql => self.mysql_pieces(database, objects).await,
+            Engine::Oracle => self.oracle_pieces(database, objects).await,
+        }
+    }
+
     /// One script for all `objects`, which come in the order that their dependencies need.
     pub async fn script(&self, database: &str, objects: &[DbObject], options: ScriptOptions) -> Result<String, String> {
         let engine = self.engine;
-        let pieces = match engine {
-            Engine::SqlServer => mssql_ddl::pieces(self, database, objects).await?,
-            Engine::Postgres => pg_ddl::pieces(self, database, objects).await?,
-            Engine::MySql => self.mysql_pieces(database, objects).await?,
-            Engine::Oracle => self.oracle_pieces(database, objects).await?,
-        };
+        let pieces = self.pieces(database, objects).await?;
         let order = creation_order(objects, &pieces);
         let guard = options.create || objects.len() > 1;
         let mut out = String::new();

@@ -34,6 +34,17 @@ foreach ($encoding in [Text.Encoding]::GetEncoding(28591), [Text.Encoding]::Unic
     }
 }
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+# Cargo never deletes old test builds. Those of this program grow by gigabytes a day. The libraries stay until there are
+# several copies of them; the next test build then takes some minutes longer.
+$old = @('target\debug\build\gsql', 'target\debug\incremental')
+$libraries = 'target\debug\build'
+if ((Test-Path $libraries) -and (Get-ChildItem $libraries -Recurse -File | Measure-Object Length -Sum).Sum -gt 8GB) {
+    $old += $libraries
+}
+foreach ($folder in $old) {
+    if (Test-Path $folder) { Remove-Item $folder -Recurse -Force -ErrorAction Continue }
+}
+
 "$exe`n$tag, $([math]::Round($bytes.Length / 1MB)) MB, SHA-256 $hash"
 
 if ($Publish) {

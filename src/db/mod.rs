@@ -1,9 +1,11 @@
 //! Engine-neutral session protocol. Each query tab owns one session, like a query window in SSMS.
 pub mod batch;
 pub mod catalog;
+pub mod compare;
 pub mod ddl;
 pub mod design;
 pub mod engine;
+pub mod isolation;
 pub mod mssql;
 mod mssql_catalog;
 mod mssql_ddl;
@@ -20,7 +22,9 @@ pub mod prerequisite;
 pub mod result;
 mod save;
 mod script;
+pub mod structure;
 pub mod statement;
+pub mod sync;
 pub mod target;
 
 use std::sync::OnceLock;
