@@ -123,7 +123,7 @@ cell in the meantime is overwritten.
 marks a row, and pressing it again takes the mark back. Both are stored together with the changed cells. A new row whose
 key only the server knows, such as a default `NEWID()` or anything on Oracle, shows `?` until the query runs again.
 
-Results are shown in pages of 500 rows (Alt+PageDown and Alt+PageUp, or the buttons above the grid). When the script is a
+Results are shown in pages of 500 rows (Alt+PageDown and Alt+PageUp, or the buttons below the grid). When the script is a
 single query, it is stopped on the server after the first pages, so it holds no locks while you read. Turning to a page
 that was not read runs the query again for more rows; without an ORDER BY the server may return them in another order. All
 rows are read at once in an open transaction, in scripts with several statements, and, except on SQL Server, when the query

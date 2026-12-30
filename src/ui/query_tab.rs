@@ -1371,6 +1371,7 @@ impl QueryTab {
             )
             .child(self.render_result_actions(cx)))
             .child(div().flex_1().min_h_0().child(body))
+            .children(self.render_pages(cx))
     }
 
     fn render_result_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1405,7 +1406,6 @@ impl QueryTab {
                         )
                     })
             })
-            .children(self.render_pages(cx))
             .when(self.results.len() == 1 && self.active_result == 0 && self.run.is_none(), |row| {
                 row.child(
                     Button::new("add-row")
@@ -1439,46 +1439,59 @@ impl QueryTab {
             })
     }
 
-    /// Which rows are on the page, and the buttons to turn it.
+    /// The bar below the grid: which rows are on the page, and the buttons to turn it.
     fn render_pages(&self, cx: &mut Context<Self>) -> Option<Div> {
         let data = self.results.get(self.active_result)?.read(cx).delegate();
-        if !data.is_paged() {
-            return None;
-        }
-        let page = data.page();
-        let last = page + 1 >= data.pages() && !data.more;
+        let (page, pages, more, total) = (data.page(), data.pages(), data.more, data.total_rows());
         let first = page * PAGE;
-        let label = format!(
-            "{}–{} of {}{}",
-            first + 1,
-            first + data.shown_rows(),
-            data.total_rows(),
-            if data.more { "+" } else { "" }
-        );
+        let label = match total {
+            0 => "No rows".to_string(),
+            1 => "1 row".to_string(),
+            _ if data.is_paged() => {
+                format!("Rows {}–{} of {total}{}", first + 1, first + data.shown_rows(), if more { "+" } else { "" })
+            }
+            _ => format!("{total} rows"),
+        };
         let reading = self.run.as_ref().is_some_and(|run| run.reload.is_some());
         let button = |id: &'static str, icon: LucideIcon, tooltip: &'static str| {
-            Button::new(id).xsmall().ghost().icon(icon).tooltip(tooltip)
+            Button::new(id).debug_selector(move || id.to_string()).xsmall().ghost().icon(icon).tooltip(tooltip)
         };
+        let bar = h_flex()
+            .flex_shrink_0()
+            .h(px(28.))
+            .px_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().muted_foreground);
+        if !data.is_paged() {
+            return Some(bar.child(label));
+        }
+        let last = if more { "The last page is known once all rows are read" } else { "Last page" };
         Some(
-            h_flex()
-                .gap_1()
-                .child(
-                    button("first-page", LucideIcon::ChevronsLeft, "First page")
-                        .disabled(page == 0)
-                        .on_click(cx.listener(|this, _, _, cx| this.show_page(0, cx))),
-                )
-                .child(
-                    button("previous-page", LucideIcon::ChevronLeft, "Previous page (Alt+PageUp)")
-                        .disabled(page == 0)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_page(false, cx))),
-                )
-                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(label))
-                .child(
-                    button("next-page", LucideIcon::ChevronRight, "Next page (Alt+PageDown)")
-                        .disabled(last)
-                        .loading(reading)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_page(true, cx))),
-                ),
+            bar.child(
+                button("first-page", LucideIcon::ChevronsLeft, "First page")
+                    .disabled(page == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_page(0, cx))),
+            )
+            .child(
+                button("previous-page", LucideIcon::ChevronLeft, "Previous page (Alt+PageUp)")
+                    .disabled(page == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_page(false, cx))),
+            )
+            .child(
+                button("next-page", LucideIcon::ChevronRight, "Next page (Alt+PageDown)")
+                    .disabled(page + 1 >= pages && !more)
+                    .loading(reading)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_page(true, cx))),
+            )
+            .child(
+                button("last-page", LucideIcon::ChevronsRight, last)
+                    .disabled(more || page + 1 >= pages)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_page(pages - 1, cx))),
+            )
+            .child(div().pl_2().child(label)),
         )
     }
 

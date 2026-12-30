@@ -1291,6 +1291,13 @@ fn results_are_read_and_shown_in_pages(cx: &mut TestAppContext) {
     run(&w, "f5", cx);
     turn(&tab, "alt-pagedown alt-pagedown alt-pagedown", cx);
     assert_eq!(page(&tab, cx), (2, 1203, false, "1001".into(), "1203".into()));
+    // The buttons below the grid.
+    let none = Modifiers::default();
+    for (button, page_now) in [("first-page", 0), ("next-page", 1), ("last-page", 2), ("next-page", 2), ("previous-page", 1)] {
+        click(button, MouseButton::Left, none, 1, cx);
+        cx.run_until_parked();
+        assert_eq!(page(&tab, cx).0, page_now, "{button}");
+    }
     replace_text(&tab, "begin tran", cx);
     run(&w, "f5", cx);
     replace_text(&tab, "select top 30000 row_number() over (order by (select 1)) n from sys.all_columns a cross join sys.all_columns b", cx);
