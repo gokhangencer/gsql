@@ -47,6 +47,10 @@ pub struct ResultGrid {
     /// Saved rows whose other values are not known.
     pub incomplete: BTreeSet<usize>,
     pub selection: Selection,
+    /// The page on the screen, counted from 0. Lines are counted from its first one.
+    page: usize,
+    /// The query was stopped after these rows; there are more.
+    pub more: bool,
     /// Set while the mouse selects. Scrolls when it leaves the grid.
     drag: Option<Drag>,
     /// Where the grid was drawn.
@@ -60,6 +64,9 @@ struct Drag {
     _scroll: Task<()>,
 }
 
+/// Rows on one page.
+pub const PAGE: usize = 500;
+
 /// How often the grid scrolls while the mouse selects outside of it.
 const SCROLL_INTERVAL: Duration = Duration::from_millis(40);
 /// Selections above this are counted, but not added up.
@@ -71,17 +78,59 @@ const CELL_PADDING: Pixels = px(4.);
 
 impl ResultGrid {
     pub fn new(set: ResultSet, tab: WeakEntity<QueryTab>) -> Self {
-        Self { set, edits: BTreeMap::new(), saved: HashMap::new(), editor: None, added: 0, new: BTreeSet::new(), deleted: BTreeSet::new(), gone: BTreeSet::new(), incomplete: BTreeSet::new(), selection: Selection::default(), drag: None, bounds: Rc::default(), tab }
+        Self { set, edits: BTreeMap::new(), saved: HashMap::new(), editor: None, added: 0, new: BTreeSet::new(), deleted: BTreeSet::new(), gone: BTreeSet::new(), incomplete: BTreeSet::new(), selection: Selection::default(), page: 0, more: false, drag: None, bounds: Rc::default(), tab }
     }
 
-    /// Rows on the screen.
-    pub fn shown_rows(&self) -> usize {
+    /// Rows on all pages that are loaded.
+    pub fn total_rows(&self) -> usize {
         self.set.rows() + self.added - self.gone.len()
     }
 
-    /// The row behind a line of the screen. Everything here except the table itself counts rows that way.
+    /// Rows on the page.
+    pub fn shown_rows(&self) -> usize {
+        self.total_rows().saturating_sub(self.page * PAGE).min(PAGE)
+    }
+
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    /// Pages that are loaded.
+    pub fn pages(&self) -> usize {
+        self.total_rows().div_ceil(PAGE).max(1)
+    }
+
+    pub fn is_paged(&self) -> bool {
+        self.more || self.pages() > 1
+    }
+
+    pub fn set_page(&mut self, page: usize) {
+        self.page = page.min(self.pages() - 1);
+        self.selection.clear();
+    }
+
+    /// Shows only full pages, because the rest of the last one has not been read.
+    pub fn stop_early(&mut self) {
+        self.more = true;
+        let rows = self.set.rows();
+        self.gone.extend(rows - rows % PAGE..rows);
+    }
+
+    /// Takes rows that were read again. Changes must have been saved before.
+    pub fn replace(&mut self, set: ResultSet) {
+        let old = std::mem::replace(self, Self::new(set, self.tab.clone()));
+        self.bounds = old.bounds;
+        self.page = old.page.min(self.pages() - 1);
+    }
+
+    /// The row behind a line of the page. Everything here except the table itself counts rows that way.
     pub fn row_at(&self, line: usize) -> usize {
-        let mut row = line;
+        self.nth_row(self.page * PAGE + line)
+    }
+
+    /// The row at a place among the rows of all pages.
+    pub fn nth_row(&self, place: usize) -> usize {
+        let mut row = place;
         for gone in &self.gone {
             if *gone > row {
                 break;
@@ -91,8 +140,18 @@ impl ResultGrid {
         row
     }
 
-    pub fn line_of(&self, row: usize) -> usize {
+    /// The opposite of `nth_row`.
+    pub fn place_of(&self, row: usize) -> usize {
         row - self.gone.range(..row).count()
+    }
+
+    /// Turns to the page with this row and returns its line there.
+    pub fn show_row(&mut self, row: usize) -> usize {
+        let place = self.place_of(row);
+        if place / PAGE != self.page {
+            self.set_page(place / PAGE);
+        }
+        place % PAGE
     }
 
     pub fn add_row(&mut self) -> usize {
@@ -258,7 +317,7 @@ impl ResultGrid {
         menu.item(item("Copy", |grid, _| grid.selected_text(false).unwrap_or_default()))
         .item(item("Copy with Headers", |grid, _| grid.selected_text(true).unwrap_or_default()))
         .item(item("Copy Row", |grid, line| grid.tsv(line..line + 1, false)))
-        .item(item("Copy All with Headers", |grid, _| grid.tsv(0..grid.shown_rows(), true)))
+        .item(item(if self.is_paged() { "Copy Page with Headers" } else { "Copy All with Headers" }, |grid, _| grid.tsv(0..grid.shown_rows(), true)))
         .separator()
         .item(edit("Edit Cell", QueryTab::edit_cell))
         .item(edit("Set to NULL", QueryTab::set_null))
@@ -524,7 +583,7 @@ impl TableDelegate for ResultGrid {
             let (color, label) = match (new, deleted) {
                 (true, _) => (theme.success, "+".to_string()),
                 (_, true) => (theme.danger, "−".to_string()),
-                _ => (theme.muted_foreground, (line + 1).to_string()),
+                _ => (theme.muted_foreground, (self.page * PAGE + line + 1).to_string()),
             };
             return select(space, cx).children(highlight).child(cell.text_color(color).child(label)).context_menu(menu).into_any_element();
         }
@@ -557,7 +616,7 @@ impl TableDelegate for ResultGrid {
 
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
         match col {
-            0 => (row + 1).to_string(),
+            0 => (self.page * PAGE + row + 1).to_string(),
             _ => self.value(self.row_at(row), col - 1).unwrap_or("NULL").to_string(),
         }
     }

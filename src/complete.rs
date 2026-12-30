@@ -294,7 +294,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn usable_in_from(kind: ObjectKind) -> bool {
-    !matches!(kind, ObjectKind::Procedure | ObjectKind::ScalarFunction | ObjectKind::Package)
+    matches!(kind, ObjectKind::Table | ObjectKind::View | ObjectKind::TableFunction | ObjectKind::Synonym)
 }
 
 /// Describes the cursor position, or `None` where completion makes no sense.

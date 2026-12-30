@@ -19,11 +19,13 @@ use gpui_component::{
     v_flex,
 };
 
+use gpui_kit_assets::IconName as LucideIcon;
+
 use super::{
     bookmarks::Bookmarks,
     completion::{CompletionSource, SqlCompletion},
     keymap::*,
-    results::{CellEditor, ResultGrid, copy_selection, end_drag, extend_selection, select_all},
+    results::{CellEditor, PAGE, ResultGrid, copy_selection, end_drag, extend_selection, select_all},
     text_ops,
 };
 use crate::{
@@ -84,6 +86,24 @@ struct Run {
     /// Result sets beyond the limit; rows for them are discarded.
     skipped_sets: usize,
     messages: usize,
+    /// The query may be stopped after this many rows.
+    limit: Option<usize>,
+    /// It was stopped for that reason, not by the user.
+    stopped: bool,
+    reload: Option<Reload>,
+}
+
+/// Runs the query of the result again for more of its rows. The old ones stay until the new ones are complete.
+struct Reload {
+    set: ResultSet,
+    then: AfterReload,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum AfterReload {
+    ShowPage(usize),
+    Export(export::Format),
 }
 
 pub struct QueryTab {
@@ -113,7 +133,7 @@ pub struct QueryTab {
     pub(super) origin: Origin,
     /// Result rows being stored, and their statements.
     pub(super) saving: Option<(Vec<usize>, String)>,
-    exporting: Option<Task<()>>,
+    pub(super) exporting: Option<Task<()>>,
     /// Script waiting for the connection to open.
     pending: Option<(String, usize)>,
     pub results: Vec<Entity<TableState<ResultGrid>>>,
@@ -336,9 +356,151 @@ impl QueryTab {
         if let Some(session) = &mut self.session {
             session.run(sql.clone(), first_line);
         }
-        self.run =
-            Some(Run { sql, started_at: super::unix_now(), rows: 0, bytes: 0, skipped_sets: 0, messages: 0 });
+        let limit = edit::is_single_query(self.engine(), &sql).then_some(PAGE);
+        self.run = Some(Run {
+            sql,
+            started_at: super::unix_now(),
+            rows: 0,
+            bytes: 0,
+            skipped_sets: 0,
+            messages: 0,
+            limit,
+            stopped: false,
+            reload: None,
+        });
         cx.notify();
+    }
+
+    /// Ends the query on the server once there are enough rows, so that it neither reads on nor keeps locks. Stopping
+    /// a query could undo an open transaction, so in one all rows are read.
+    fn stop_when_full(&mut self, loaded: usize) {
+        let (Some(run), Some(session)) = (&mut self.run, &self.session) else { return };
+        if run.limit.is_some_and(|limit| loaded > limit) && !run.stopped && !self.transaction {
+            run.stopped = true;
+            session.cancel();
+        }
+    }
+
+    /// Whether the visible result has rows that were not read.
+    pub fn has_more(&self, cx: &App) -> bool {
+        self.results.first().is_some_and(|grid| grid.read(cx).delegate().more)
+    }
+
+    /// Turns to a page of the visible result, reading it first if necessary.
+    pub fn show_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.finish_edit(cx);
+        let Some(grid) = self.results.get(self.active_result).cloned() else { return };
+        let data = grid.read(cx).delegate();
+        if page >= data.pages() && data.more {
+            return self.reload(AfterReload::ShowPage(page), cx);
+        }
+        if page == data.page() || page >= data.pages() {
+            return;
+        }
+        grid.update(cx, |grid, cx| {
+            grid.clear_selection(cx);
+            grid.delegate_mut().set_page(page);
+            grid.scroll_to_row(0, cx);
+            cx.notify();
+        });
+        self.describe_selection(cx);
+    }
+
+    fn step_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.results.get(self.active_result).map(|grid| grid.read(cx).delegate().page()) else { return };
+        match forward {
+            true => self.show_page(page + 1, cx),
+            false if page > 0 => self.show_page(page - 1, cx),
+            false => {}
+        }
+    }
+
+    fn reload(&mut self, then: AfterReload, cx: &mut Context<Self>) {
+        if self.is_running() || self.switching {
+            return;
+        }
+        if self.has_edits(cx) {
+            return self.problem("Save or discard the changes first: more rows have to be read.", cx);
+        }
+        let Some(loaded) = self.results.first().map(|grid| grid.read(cx).delegate().set.rows()) else { return };
+        let session = self.session.as_mut().filter(|_| self.link == Link::Online && self.database == self.origin.database);
+        let Some(session) = session else {
+            return self.problem("The connection has changed. Run the query again to read more rows.", cx);
+        };
+        session.run(self.origin.sql.clone(), 1);
+        self.run = Some(Run {
+            sql: String::new(),
+            started_at: super::unix_now(),
+            rows: 0,
+            bytes: 0,
+            skipped_sets: 0,
+            messages: 0,
+            // Every time much more than before, so that turning many pages does not run the query for each of them.
+            limit: match then {
+                AfterReload::ShowPage(page) => Some(((page + 1) * PAGE).max(loaded * 4)),
+                AfterReload::Export(_) => None,
+            },
+            stopped: false,
+            reload: Some(Reload { set: ResultSet::default(), then, error: None }),
+        });
+        cx.notify();
+    }
+
+    /// Handles what belongs to a reload and gives back the rest.
+    fn on_reload_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) -> Option<Event> {
+        let run = self.run.as_mut()?;
+        let reload = run.reload.as_mut()?;
+        match event {
+            Event::ResultStarted(columns) => reload.set = ResultSet::new(columns),
+            Event::Rows(chunk) => {
+                run.bytes += reload.set.append(chunk, MEMORY_LIMIT.saturating_sub(run.bytes));
+                let loaded = reload.set.rows();
+                self.stop_when_full(loaded);
+            }
+            Event::Message { kind: MessageKind::Error, text } => {
+                reload.error.get_or_insert(text);
+            }
+            Event::Message { .. } | Event::RowsAffected(_) => {}
+            Event::Finished { outcome, .. } => self.on_reloaded(outcome, window, cx),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn on_reloaded(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Run { stopped, reload: Some(reload), .. }) = self.run.take() else { return };
+        let Some(grid) = self.results.first().cloned() else { return };
+        let more = stopped && outcome == Outcome::Cancelled;
+        match outcome {
+            Outcome::Failed => return self.problem(reload.error.unwrap_or("Reading more rows failed.".into()), cx),
+            Outcome::Cancelled if !more => return,
+            _ => {}
+        }
+        if reload.set.columns != grid.read(cx).delegate().set.columns {
+            return self.problem("The result has other columns now. Run the query again.", cx);
+        }
+        let dropped = reload.set.dropped;
+        self.rows = grid.update(cx, |grid, cx| {
+            grid.clear_selection(cx);
+            let grid = grid.delegate_mut();
+            grid.replace(reload.set);
+            if more {
+                grid.stop_early();
+            }
+            cx.notify();
+            grid.total_rows()
+        });
+        self.describe_selection(cx);
+        match reload.then {
+            AfterReload::Export(format) => self.export(format, window, cx),
+            AfterReload::ShowPage(page) => {
+                if dropped > 0 {
+                    self.problem(format!("{dropped} more rows did not fit in memory."), cx);
+                }
+                let last = grid.read(cx).delegate().pages() - 1;
+                self.show_page(page.min(last), cx);
+            }
+        }
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -355,6 +517,12 @@ impl QueryTab {
     }
 
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let event = if self.run.as_ref().is_some_and(|run| run.reload.is_some()) {
+            let Some(event) = self.on_reload_event(event, window, cx) else { return cx.notify() };
+            event
+        } else {
+            event
+        };
         match event {
             Event::Connected { database, spid, version } => {
                 self.link = Link::Online;
@@ -423,7 +591,7 @@ impl QueryTab {
                 if run.skipped_sets == 0
                     && let Some(grid) = self.results.last()
                 {
-                    grid.update(cx, |grid, cx| {
+                    let loaded = grid.update(cx, |grid, cx| {
                         let first = {
                             let set = &mut grid.delegate_mut().set;
                             let first = set.rows() == 0;
@@ -435,7 +603,9 @@ impl QueryTab {
                             grid.refresh(cx);
                         }
                         cx.notify();
+                        grid.delegate().set.rows()
                     });
+                    self.stop_when_full(loaded);
                 }
             }
             Event::Message { kind: MessageKind::Info, .. } if self.switching => {}
@@ -477,6 +647,17 @@ impl QueryTab {
 
     fn on_finished(&mut self, outcome: Outcome, elapsed: Duration, cx: &mut Context<Self>) {
         self.elapsed = Some(elapsed);
+        let stopped = self.run.as_ref().is_some_and(|run| run.stopped) && outcome == Outcome::Cancelled;
+        let outcome = if stopped { Outcome::Success } else { outcome };
+        if let (true, Some(grid), Some(run)) = (stopped, self.results.first(), &mut self.run) {
+            self.rows = grid.update(cx, |grid, cx| {
+                grid.delegate_mut().stop_early();
+                cx.notify();
+                grid.delegate().total_rows()
+            });
+            run.rows = self.rows;
+            self.message(MessageKind::Info, "The first rows were read. The page buttons read more, and an export has all.");
+        }
         let (skipped, messages) = self.run.as_ref().map_or((0, 0), |r| (r.skipped_sets, r.messages));
         for ix in 0..self.results.len() {
             let (kept, dropped) = {
@@ -642,7 +823,7 @@ impl QueryTab {
     fn go_to(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(grid) = self.results.first() {
             grid.update(cx, |grid, cx| {
-                let line = grid.delegate().line_of(row);
+                let line = grid.delegate_mut().show_row(row);
                 grid.set_selected_cell(line, col + 1, cx);
                 grid.scroll_to_row(line, cx);
                 grid.scroll_to_col(col + 1, cx);
@@ -864,7 +1045,7 @@ impl QueryTab {
                 (_, true) => target.insert(&edits),
                 _ => target.change(current, &edits),
             };
-            change.map_err(|e| format!("Row {}, {e}", grid.line_of(*row) + 1))
+            change.map_err(|e| format!("Row {}, {e}", grid.place_of(*row) + 1))
         };
         let changes = rows.iter().map(change).collect::<Result<_, _>>()?;
         Ok((rows, changes))
@@ -1002,14 +1183,17 @@ impl QueryTab {
     }
 
     /// Writes the visible result to a file that the user picks.
-    fn export(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_edit(cx);
         let Some(grid) = self.results.get(self.active_result) else { return };
         let grid = grid.read(cx).delegate();
+        if grid.more {
+            return self.reload(AfterReload::Export(format), cx);
+        }
         let mut changed: HashMap<_, _> = grid.saved.clone();
         changed.extend(grid.edits.iter().map(|(cell, value)| (*cell, value.clone())));
         // Rows are shared with the grid, so this is cheap.
-        let rows = (0..grid.shown_rows()).map(|line| grid.row_at(line)).filter(|row| !grid.deleted.contains(row)).collect();
+        let rows = (0..grid.total_rows()).map(|place| grid.nth_row(place)).filter(|row| !grid.deleted.contains(row)).collect();
         let table = export::Table { set: grid.set.clone(), changed, rows };
         let folder = std::env::home_dir().unwrap_or_default();
         let name = format!("{}.{}", self.title.trim_end_matches(".sql"), format.extension());
@@ -1035,7 +1219,7 @@ impl QueryTab {
     }
 
     fn finish_run(&mut self, outcome: &str, elapsed: Duration, cx: &mut Context<Self>) {
-        if let Some(run) = self.run.take() {
+        if let Some(run) = self.run.take().filter(|run| run.reload.is_none()) {
             cx.emit(TabEvent::Executed(HistoryEntry {
                 id: 0,
                 executed_at: run.started_at,
@@ -1112,8 +1296,8 @@ impl QueryTab {
 
     fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let labels = self.results.iter().enumerate().map(|(ix, grid)| {
-            let rows = grid.read(cx).delegate().shown_rows();
-            format!("Result {} ({rows})", ix + 1)
+            let grid = grid.read(cx).delegate();
+            format!("Result {} ({}{})", ix + 1, grid.total_rows(), if grid.more { "+" } else { "" })
         });
         let labels: Vec<String> = labels.chain(["Messages".to_string()]).collect();
         let active = self.active_result.min(self.results.len());
@@ -1137,6 +1321,8 @@ impl QueryTab {
                             this.edit_cell(row, col - 1, window, cx);
                         }
                     }))
+                    .on_action(cx.listener(|this, _: &NextPage, _, cx| this.step_page(true, cx)))
+                    .on_action(cx.listener(|this, _: &PrevPage, _, cx| this.step_page(false, cx)))
                     .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
                     .on_action(cx.listener(|this, _: &DeleteRow, window, cx| {
                         this.delete_selected_rows(window, cx);
@@ -1219,6 +1405,7 @@ impl QueryTab {
                         )
                     })
             })
+            .children(self.render_pages(cx))
             .when(self.results.len() == 1 && self.active_result == 0 && self.run.is_none(), |row| {
                 row.child(
                     Button::new("add-row")
@@ -1250,6 +1437,49 @@ impl QueryTab {
                         }),
                 )
             })
+    }
+
+    /// Which rows are on the page, and the buttons to turn it.
+    fn render_pages(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let data = self.results.get(self.active_result)?.read(cx).delegate();
+        if !data.is_paged() {
+            return None;
+        }
+        let page = data.page();
+        let last = page + 1 >= data.pages() && !data.more;
+        let first = page * PAGE;
+        let label = format!(
+            "{}–{} of {}{}",
+            first + 1,
+            first + data.shown_rows(),
+            data.total_rows(),
+            if data.more { "+" } else { "" }
+        );
+        let reading = self.run.as_ref().is_some_and(|run| run.reload.is_some());
+        let button = |id: &'static str, icon: LucideIcon, tooltip: &'static str| {
+            Button::new(id).xsmall().ghost().icon(icon).tooltip(tooltip)
+        };
+        Some(
+            h_flex()
+                .gap_1()
+                .child(
+                    button("first-page", LucideIcon::ChevronsLeft, "First page")
+                        .disabled(page == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_page(0, cx))),
+                )
+                .child(
+                    button("previous-page", LucideIcon::ChevronLeft, "Previous page (Alt+PageUp)")
+                        .disabled(page == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_page(false, cx))),
+                )
+                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(label))
+                .child(
+                    button("next-page", LucideIcon::ChevronRight, "Next page (Alt+PageDown)")
+                        .disabled(last)
+                        .loading(reading)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_page(true, cx))),
+                ),
+        )
     }
 
     fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {

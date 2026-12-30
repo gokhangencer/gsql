@@ -32,15 +32,15 @@ fn connect() -> Conn {
 }
 
 /// Creates a database that is dropped again, even when the test fails.
-fn with_database(name: &str, test: impl FnOnce(&mut Conn, &str) + std::panic::UnwindSafe) {
+fn with_database(name: &str, test: impl FnOnce(&mut Conn, &str)) {
     let mut c = connect();
     let db = format!("gsql_test_{name}`{}", std::process::id());
     let quoted = Engine::MySql.quote(&db);
     assert_eq!(c.run(&format!("create database {quoted}")).errors, Vec::<String>::new());
-    let result = std::panic::catch_unwind(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (mut own, _) = open(ConnectOptions { database: db.clone(), ..options() }).unwrap();
         test(&mut own, &db);
-    });
+    }));
     assert_eq!(c.run(&format!("drop database {quoted}")).errors, Vec::<String>::new());
     result.unwrap();
 }
@@ -201,5 +201,83 @@ fn saves_edited_rows() {
         let objects = block_on(catalog.objects(db)).unwrap();
         let columns = block_on(catalog.columns(db, objects.iter().find(|o| &*o.name == "n").unwrap())).unwrap();
         c.check_numbering("n", &columns);
+    });
+}
+
+#[test]
+#[ignore = "needs GSQL_TEST_MYSQL"]
+fn scripts_recreate_a_database_and_designs_change_tables() {
+    use gsql::db::{ddl::ScriptOptions, design::{self, ColumnDesign}};
+    with_database("ddl_a", |a, from| {
+        with_database("ddl_b", |b, to| {
+            let out = a.run(
+                "create table zoo (id int primary key);
+                 create table animal (id int auto_increment primary key, zoo int, price decimal(9,2) not null default 1.5, name varchar(50) default 'it''s;',
+                    twice decimal(9,2) as (price * 2) stored, key (name), constraint fk_zoo foreign key (zoo) references zoo (id)) comment 'x';
+                 create view b_first as select id from animal; create view a_second as select id from b_first;
+                 DELIMITER //
+                 create procedure feed(in a int, out total int) begin set total = 1; end//
+                 create function tax(x int) returns int deterministic begin return x; end//
+                 create trigger on_animal before insert on animal for each row begin set new.zoo = null; end//",
+            );
+            assert_eq!(out.errors, Vec::<String>::new());
+            let catalog = Catalog::new(options());
+            let script = |db: &str, drop| {
+                let objects = block_on(catalog.objects(db)).unwrap();
+                assert_eq!(objects.len(), 6);
+                block_on(catalog.script(db, &objects, ScriptOptions { create: true, drop, schemas: true })).unwrap()
+            };
+            let first = script(from, false);
+            assert!(!first.contains(from.split('`').next().unwrap()), "{first}");
+            assert_eq!(b.run(&first).errors, Vec::<String>::new(), "{first}");
+            assert_eq!(script(to, false), first);
+            let again = script(to, true);
+            assert_eq!(b.run(&again).errors, Vec::<String>::new(), "{again}");
+            assert_eq!(script(to, false), first);
+            let find = |name: &str| block_on(catalog.objects(from)).unwrap().into_iter().find(|o| &*o.name == name).unwrap();
+            let parameters = block_on(catalog.parameters(from, &find("feed"))).unwrap();
+            let parameters: Vec<_> = parameters.iter().map(|p| (&*p.name, &*p.ty, p.output)).collect();
+            assert_eq!(parameters, [("a", "int", false), ("total", "int", true)]);
+        });
+
+        let column = |name: &str, ty: &str| ColumnDesign { name: name.into(), ty: ty.into(), nullable: true, ..Default::default() };
+        let table = design::TableDesign {
+            name: "pet".into(),
+            columns: vec![
+                ColumnDesign { key: Some(1), automatic: true, ..column("id", "int") },
+                ColumnDesign { default: "'it''s'".into(), comment: "It's \\".into(), ..column("nick", "varchar(9)") },
+                ColumnDesign { key: Some(2), ..column("kind", "int") },
+                column("old", "int"),
+                ColumnDesign { default: "CURRENT_TIMESTAMP".into(), extra: "on update CURRENT_TIMESTAMP".into(), ..column("at", "datetime") },
+                ColumnDesign { default: "(concat('a','b'))".into(), extra: "COLLATE utf8mb4_bin".into(), ..column("uid", "varchar(36)") },
+            ],
+            ..Default::default()
+        };
+        let sql = design::create(Engine::MySql, &table).unwrap();
+        assert_eq!(a.run(&sql).errors, Vec::<String>::new(), "{sql}");
+        assert_eq!(a.run("insert into pet (kind) values (3)").errors, Vec::<String>::new());
+        let catalog = Catalog::new(options());
+        let read = |name: &str| {
+            let object = block_on(catalog.objects(from)).unwrap().into_iter().find(|o| &*o.name == name).unwrap();
+            block_on(catalog.design(from, &object)).unwrap()
+        };
+        let old = read("pet");
+        let mut new = old.clone();
+        new.name = "beast".into();
+        new.columns.remove(3);
+        new.columns[1].name = "nick name".into();
+        new.columns[1].ty = "varchar(20)".into();
+        new.columns[2] = ColumnDesign { key: None, ..new.columns[2].clone() };
+        new.columns[3].name = "changed".into();
+        new.columns[4].comment = "id".into();
+        new.columns.push(ColumnDesign { default: "1".into(), nullable: false, ..column("age", "int") });
+        let sql = design::alter(Engine::MySql, &old, &new).unwrap();
+        assert_eq!(a.run(&sql).errors, Vec::<String>::new(), "{sql}");
+        let now = read("beast");
+        for (now, wanted) in now.columns.iter().zip(&new.columns) {
+            assert_eq!(*now, ColumnDesign { original: Some(wanted.name.clone()), ..wanted.clone() });
+        }
+        assert_eq!((now.columns.len(), &*now.columns[1].default, &*now.columns[1].comment), (6, "'it\\'s'", "It's \\"));
+        assert_eq!(a.run("select `nick name` from beast").sets[0].cell(0, 0), Some("it's"));
     });
 }

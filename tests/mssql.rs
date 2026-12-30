@@ -274,3 +274,143 @@ fn saves_edited_rows() {
     assert_eq!(c.save(vec![change]).unwrap()[0].as_ref().unwrap().cell(0, 0), Some("7"));
     assert_eq!(c.run("SELECT @@TRANCOUNT").sets[0].cell(0, 0), Some("0"));
 }
+
+/// Runs `test` with sessions in two new databases that are dropped again.
+fn with_two_databases(name: &str, test: impl FnOnce([(&mut Conn, &str); 2]) + std::panic::UnwindSafe) {
+    let mut c = connect();
+    let names = ["a", "b"].map(|n| format!("gsql_{name}_{n}_{}", std::process::id()));
+    for db in &names {
+        assert_eq!(c.run(&format!("CREATE DATABASE {db};")).errors, Vec::<String>::new());
+    }
+    let result = std::panic::catch_unwind(|| {
+        let [mut a, mut b] = names.each_ref().map(|db| {
+            let mut own = connect();
+            assert_eq!(own.run(&format!("USE {db};")).errors, Vec::<String>::new());
+            own
+        });
+        test([(&mut a, &names[0]), (&mut b, &names[1])]);
+    });
+    for db in &names {
+        let out = c.run(&format!("ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db};"));
+        assert_eq!(out.outcome, Some(Outcome::Success), "cleanup: {:?}", out.errors);
+    }
+    result.unwrap();
+}
+
+#[test]
+fn scripts_recreate_a_database() {
+    use gsql::db::{catalog::Catalog, ddl::ScriptOptions};
+    with_two_databases("ddl", |[(a, from), (b, to)]| {
+        let out = a.run(
+            "CREATE SCHEMA app;\nGO\nCREATE TYPE app.Code FROM varchar(10) NOT NULL;\nGO
+             CREATE TYPE dbo.Ids AS TABLE (Id int NOT NULL PRIMARY KEY, Note nvarchar(20) NULL DEFAULT 'x');\nGO
+             CREATE SEQUENCE dbo.Numbers AS bigint START WITH 5 INCREMENT BY 2 CACHE 10;\nGO
+             CREATE FUNCTION dbo.Tax(@x decimal(9,2)) RETURNS decimal(9,2) AS BEGIN RETURN @x * 0.2 END;\nGO
+             CREATE TABLE dbo.[Zoo Keeper] (Id int IDENTITY(10,5) CONSTRAINT PK_Keeper PRIMARY KEY NONCLUSTERED, Boss int NULL
+                CONSTRAINT FK_Boss REFERENCES dbo.[Zoo Keeper](Id), Name nvarchar(50) COLLATE Latin1_General_BIN NOT NULL UNIQUE);
+             CREATE TABLE app.Animal (Id int NOT NULL, Part smallint NOT NULL, Code app.Code, Keeper int NULL,
+                Price decimal(9,2) NOT NULL CONSTRAINT DF_Price DEFAULT (dbo.Tax(5)), Born datetime2(3) DEFAULT (sysdatetime()),
+                Total AS (Price * 2) PERSISTED, Uid uniqueidentifier ROWGUIDCOL, Blob varbinary(max), Amount float,
+                CONSTRAINT PK_Animal PRIMARY KEY CLUSTERED (Part DESC, Id),
+                CONSTRAINT CK_Price CHECK (Price > 0), CHECK (Id <> 7),
+                CONSTRAINT FK_Keeper FOREIGN KEY (Keeper) REFERENCES dbo.[Zoo Keeper](Id) ON DELETE SET NULL ON UPDATE CASCADE);
+             ALTER TABLE app.Animal NOCHECK CONSTRAINT CK_Price;
+             CREATE UNIQUE INDEX IX_Code ON app.Animal (Code DESC, Id) INCLUDE (Price) WHERE Keeper IS NOT NULL;\nGO
+             CREATE VIEW dbo.B_First AS SELECT Id FROM app.Animal;\nGO
+             CREATE VIEW dbo.A_Second AS SELECT Id FROM dbo.B_First;\nGO
+             CREATE PROCEDURE dbo.Feed @Id int, @Count int = 1 OUTPUT, @List dbo.Ids READONLY AS SELECT @Count = 5;\nGO
+             SET QUOTED_IDENTIFIER OFF;\nGO\nCREATE PROCEDURE dbo.Old AS SELECT \"text\";\nGO\nSET QUOTED_IDENTIFIER ON;\nGO
+             CREATE FUNCTION dbo.Cheap(@max int) RETURNS TABLE AS RETURN SELECT * FROM app.Animal WHERE Price < @max;\nGO
+             CREATE TRIGGER app.OnAnimal ON app.Animal AFTER INSERT AS SET NOCOUNT ON;\nGO
+             DISABLE TRIGGER app.OnAnimal ON app.Animal;
+             CREATE SYNONYM dbo.Pet FOR app.Animal;\nGO
+             EXEC sp_addextendedproperty 'MS_Description', N'It''s a table', 'SCHEMA', 'app', 'TABLE', 'Animal';
+             EXEC sp_addextendedproperty 'MS_Description', N'Price ş', 'SCHEMA', 'app', 'TABLE', 'Animal', 'COLUMN', 'Price';",
+        );
+        assert_eq!(out.errors, Vec::<String>::new());
+        let catalog = Catalog::new(options(r"(localdb)\MSSQLLocalDB"));
+        let script = |db: &str, drop| {
+            block_on(async {
+                let objects: Vec<_> = catalog.objects(db).await.unwrap().into_iter().filter(|o| !o.system).collect();
+                assert_eq!(objects.len(), 12);
+                catalog.script(db, &objects, ScriptOptions { create: true, drop, schemas: true }).await.unwrap()
+            })
+        };
+        let first = script(from, false);
+        assert_eq!(b.run(&first).errors, Vec::<String>::new(), "{first}");
+        assert_eq!(script(to, false), first);
+        // Also replaces what is there.
+        let again = script(to, true);
+        assert_eq!(b.run(&again).errors, Vec::<String>::new(), "{again}");
+        assert_eq!(script(to, false), first);
+
+        let objects = block_on(catalog.objects(from)).unwrap();
+        let feed = objects.iter().find(|o| &*o.name == "Feed").unwrap();
+        let parameters = block_on(catalog.parameters(from, feed)).unwrap();
+        let parameters: Vec<_> = parameters.iter().map(|p| (&*p.name, &*p.ty, p.output)).collect();
+        assert_eq!(parameters, [("@Id", "int", false), ("@Count", "int", true), ("@List", "[dbo].[Ids]", false)]);
+    });
+}
+
+#[test]
+fn designs_change_tables() {
+    use gsql::db::{catalog::Catalog, design::{self, ColumnDesign}};
+    with_two_databases("design", |[(a, db), _]| {
+        let catalog = Catalog::new(options(r"(localdb)\MSSQLLocalDB"));
+        let read = |name: &str| {
+            block_on(async {
+                let objects = catalog.objects(db).await.unwrap();
+                catalog.design(db, objects.iter().find(|o| &*o.name == name).unwrap()).await.unwrap()
+            })
+        };
+        let column = |name: &str, ty: &str| ColumnDesign { name: name.into(), ty: ty.into(), nullable: true, ..Default::default() };
+        let table = design::TableDesign {
+            schema: "dbo".into(),
+            name: "Pet".into(),
+            columns: vec![
+                ColumnDesign { key: Some(1), automatic: true, ..column("Id", "int") },
+                ColumnDesign { default: "'x'".into(), comment: "It's".into(), ..column("Nick", "varchar(9)") },
+                ColumnDesign { key: Some(2), ..column("Kind", "int") },
+                column("Old", "int"),
+            ],
+            key_name: String::new(),
+            key_clustered: true,
+        };
+        let sql = design::create(Engine::SqlServer, &table).unwrap();
+        assert_eq!(a.run(&sql).errors, Vec::<String>::new(), "{sql}");
+        assert_eq!(a.run("INSERT Pet (Kind) VALUES (3); ALTER TABLE Pet ADD Twice AS Kind * 2;").errors, Vec::<String>::new());
+        let old = read("Pet");
+        assert_eq!((&*old.key_name, old.columns[2].key, old.columns[4].computed), ("PK_Pet", Some(2), true));
+        assert_eq!((&*old.columns[1].default, &*old.columns[1].comment), ("('x')", "It's"));
+
+        let mut new = old.clone();
+        new.name = "Animal".into();
+        new.columns.truncate(3);
+        new.columns[1] = ColumnDesign { name: "Nick Name".into(), ty: "nvarchar(20)".into(), nullable: false, comment: "New".into(), ..new.columns[1].clone() };
+        new.columns[2] = ColumnDesign { ty: "bigint".into(), key: None, ..new.columns[2].clone() };
+        new.columns.push(ColumnDesign { default: "((1))".into(), nullable: false, ..column("Age", "int") });
+        let sql = design::alter(Engine::SqlServer, &old, &new).unwrap();
+        assert_eq!(a.run(&sql).errors, Vec::<String>::new(), "{sql}");
+        let now = read("Animal");
+        assert_eq!(design::alter(Engine::SqlServer, &now, &design::TableDesign { columns: now.columns.clone(), ..new.clone() }).unwrap(), "");
+        let columns: Vec<_> = now.columns.iter().map(|c| (&*c.name, &*c.ty, c.nullable, c.key, &*c.default, &*c.comment)).collect();
+        assert_eq!(columns, [
+            ("Id", "int", false, Some(1), "", ""),
+            ("Nick Name", "nvarchar(20)", false, None, "('x')", "New"),
+            ("Kind", "bigint", false, None, "", ""),
+            ("Age", "int", false, None, "((1))", ""),
+        ]);
+        let set = &a.run("SELECT [Nick Name], Kind, Age FROM Animal").sets[0];
+        assert_eq!([0, 1, 2].map(|c| set.cell(0, c)), [Some("x"), Some("3"), Some("1")]);
+
+        // A failure undoes all of it.
+        let mut wrong = now.clone();
+        wrong.columns[3].name = "Years".into();
+        wrong.columns[1].ty = "no_such_type".into();
+        wrong.columns.push(column("Extra", "int"));
+        let sql = design::alter(Engine::SqlServer, &now, &wrong).unwrap();
+        assert_ne!(a.run(&sql).errors, Vec::<String>::new());
+        assert_eq!(read("Animal"), now);
+        assert_eq!(a.run("SELECT @@TRANCOUNT").sets[0].cell(0, 0), Some("0"));
+    });
+}

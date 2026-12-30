@@ -28,6 +28,7 @@ One file, no installation. Windows only for now.
 
 **Results**
 - Rows appear while the query runs; millions of rows with little memory; cancel at any time
+- 500 rows per page: a plain `SELECT *` stops after the first pages, and more rows are read when you turn to them
 - Several results and messages per run, open transactions shown in the status bar
 - Cells can be edited and rows added or deleted; the statements are shown first and run in one transaction
 - Select cells, rows and columns with the mouse or the keyboard and copy them, with or without headers; the status bar
@@ -40,7 +41,10 @@ One file, no installation. Windows only for now.
 - A closed tab can be reopened, and unsaved text goes to the history
 
 **Side panel**
-- Explorer with databases, schemas, tables, columns, views, procedures and functions, and their source
+- Explorer with databases, schemas, tables, columns, views, procedures, functions, sequences and types, and their source
+- Right-click an object for "Script as" CREATE, DROP, SELECT, INSERT, UPDATE or DELETE, and "Execute…" for routines
+- "Design…" and "New Table…" edit the columns of a table and write the `ALTER TABLE` or `CREATE TABLE` script
+- "Generate Scripts…" writes one script for all or some objects of a database, in an order in which it runs
 - File tree, and Git with changed files, differences and commits, also for UTF-16 files saved by SSMS
 - The explorer, the files and Git can be used with the keyboard alone
 
@@ -94,6 +98,17 @@ As in Oracle's own tools, changes are not committed until `COMMIT` runs; closing
 "Encrypt connection" is strict for other computers; a server on this computer may have no
 certificate or a self-signed one. Windows Authentication works for SQL Server only.
 
+## Scripts and table design
+
+Scripts and designs open in a new tab and change nothing until they run. The script of a table has its columns, defaults,
+keys, checks, indexes, triggers, foreign keys and descriptions, but no rows. Not included are permissions, partition
+schemes, compression, temporal settings, and XML and spatial indexes of SQL Server, and foreign tables, policies and rules
+of PostgreSQL.
+
+The designer adds, removes, renames and changes columns, the primary key, defaults and descriptions. SQL Server applies a
+change as a whole or not at all. The identity property of an existing column cannot be changed on SQL Server and Oracle.
+"DROP and CREATE" of a table loses its rows. Scripting and designing on Oracle is untested.
+
 ## Editing results
 
 The result of a single `SELECT` from one table can be edited when it contains the whole primary key, or without one the
@@ -107,6 +122,12 @@ cell in the meantime is overwritten.
 "+ Row" or Insert adds a row, for which the table needs no key; cells left at *default* are filled in by the server. Delete
 marks a row, and pressing it again takes the mark back. Both are stored together with the changed cells. A new row whose
 key only the server knows, such as a default `NEWID()` or anything on Oracle, shows `?` until the query runs again.
+
+Results are shown in pages of 500 rows (Alt+PageDown and Alt+PageUp, or the buttons above the grid). When the script is a
+single query, it is stopped on the server after the first pages, so it holds no locks while you read. Turning to a page
+that was not read runs the query again for more rows; without an ORDER BY the server may return them in another order. All
+rows are read at once in an open transaction, in scripts with several statements, and, except on SQL Server, when the query
+calls a function that GSql does not know, because stopping could undo changes. An export always has all rows.
 
 "Export" writes the shown result to CSV (UTF-8, commas) or Excel, including changes that are not saved yet. Numbers of
 more than 15 digits become text in Excel, which would otherwise round them.

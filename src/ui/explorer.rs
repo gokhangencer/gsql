@@ -22,12 +22,18 @@ use super::{
     catalog::{Load, ServerCatalog},
     connect::saved_options,
     engine_icon::engine_icon,
+    designer::{self, Designer, OnScript},
     palette,
+    script_dialog::{self, ScriptDialog},
     tree::{self, RowState, Step},
 };
 use crate::{
     complete,
-    db::{ConnectOptions, Engine, catalog::{DbObject, ObjectKind}},
+    db::{
+        ConnectOptions, Engine,
+        catalog::{Catalog, DbObject, ObjectKind},
+        ddl::{self, ScriptOptions, Template, script_name},
+    },
     store::SavedConnection,
 };
 
@@ -45,25 +51,29 @@ pub enum ExplorerEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Folder {
+pub enum Folder {
     Tables,
     Views,
     Procedures,
     Functions,
     Packages,
     Synonyms,
+    Sequences,
+    Types,
 }
 
-const FOLDERS: [(Folder, &str); 6] = [
+pub const FOLDERS: [(Folder, &str); 8] = [
     (Folder::Tables, "Tables"),
     (Folder::Views, "Views"),
     (Folder::Procedures, "Procedures"),
     (Folder::Functions, "Functions"),
     (Folder::Packages, "Packages"),
     (Folder::Synonyms, "Synonyms"),
+    (Folder::Sequences, "Sequences"),
+    (Folder::Types, "Types"),
 ];
 
-fn folder_of(kind: ObjectKind) -> Folder {
+pub fn folder_of(kind: ObjectKind) -> Folder {
     match kind {
         ObjectKind::Table => Folder::Tables,
         ObjectKind::View => Folder::Views,
@@ -71,6 +81,8 @@ fn folder_of(kind: ObjectKind) -> Folder {
         ObjectKind::TableFunction | ObjectKind::ScalarFunction => Folder::Functions,
         ObjectKind::Package => Folder::Packages,
         ObjectKind::Synonym => Folder::Synonyms,
+        ObjectKind::Sequence => Folder::Sequences,
+        ObjectKind::Type => Folder::Types,
     }
 }
 
@@ -93,6 +105,14 @@ impl Node {
             Node::Leaf(..) => None,
         }
     }
+}
+
+/// Where to find an object that a menu was opened for.
+#[derive(Clone)]
+struct Place {
+    server: i64,
+    database: SharedString,
+    id: i64,
 }
 
 #[derive(Clone)]
@@ -285,6 +305,8 @@ impl Explorer {
             Folder::Functions => LucideIcon::SquareFunction,
             Folder::Packages => LucideIcon::Package,
             Folder::Synonyms => LucideIcon::Tag,
+            Folder::Sequences => LucideIcon::ListOrdered,
+            Folder::Types => LucideIcon::Shapes,
         };
         let engine = catalog.read(cx).source.engine;
         // Otherwise the schema is already shown above.
@@ -371,71 +393,220 @@ impl Explorer {
         }
     }
 
-    fn open_definition(&mut self, server: i64, database: SharedString, id: i64, cx: &mut Context<Self>) {
-        let Some(catalog) = self.catalog_of(server, cx) else { return };
-        let (source, objects) = catalog.update(cx, |c, cx| (c.source.clone(), c.objects(&database, cx)));
+    /// Reads an object and opens the script that `write` makes of it.
+    fn script<F: Future<Output = Result<String, String>> + 'static>(
+        &mut self,
+        place: &Place,
+        write: impl FnOnce(Catalog, String, DbObject) -> F + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(catalog) = self.catalog_of(place.server, cx) else { return };
+        let place = place.clone();
+        let (source, objects) = catalog.update(cx, |c, cx| (c.source.clone(), c.objects(&place.database, cx)));
         cx.spawn(async move |this, cx| {
             let objects = objects.await.unwrap_or_default();
-            let definition = match objects.iter().find(|o| o.id == id) {
-                Some(object) => source.definition(&database, object).await,
+            let script = match objects.iter().find(|o| o.id == place.id) {
+                Some(object) => write(source, place.database.to_string(), object.clone()).await,
                 None => Err("The object no longer exists.".into()),
             };
-            let _ = this.update(cx, |this, cx| match definition {
-                Ok(Some(sql)) => this.query(server, Some(&database), sql, false, cx),
-                Ok(None) => cx.emit(ExplorerEvent::Problem("The definition is encrypted or not visible to you.".into())),
+            let _ = this.update(cx, |this, cx| match script {
+                Ok(sql) => this.query(place.server, Some(&place.database), sql, false, cx),
                 Err(e) => cx.emit(ExplorerEvent::Problem(e)),
             });
         })
         .detach();
     }
 
-    fn menu(this: WeakEntity<Self>, node: &Node, mut menu: PopupMenu) -> PopupMenu {
-        type Action = Rc<dyn Fn(&mut Explorer, &mut Context<Explorer>)>;
-        let item = |label: &'static str, action: Action| {
+    fn open_definition(&mut self, place: &Place, cx: &mut Context<Self>) {
+        let read = |source: Catalog, database: String, object: DbObject| async move {
+            let definition = source.definition(&database, &object).await?;
+            definition.ok_or_else(|| "The definition is encrypted or not visible to you.".to_string())
+        };
+        self.script(place, read, cx);
+    }
+
+    fn script_as(&mut self, place: &Place, create: bool, drop: bool, cx: &mut Context<Self>) {
+        let options = ScriptOptions { create, drop, schemas: false };
+        self.script(place, move |source, db, object| async move { source.script(&db, &[object], options).await }, cx);
+    }
+
+    fn script_template(&mut self, place: &Place, template: Template, cx: &mut Context<Self>) {
+        let write = move |source: Catalog, db: String, object: DbObject| async move {
+            let columns = source.columns(&db, &object).await?;
+            Ok(ddl::template(source.engine, &script_name(source.engine, &object), &columns, template))
+        };
+        self.script(place, write, cx);
+    }
+
+    fn script_call(&mut self, place: &Place, cx: &mut Context<Self>) {
+        let write = |source: Catalog, db: String, object: DbObject| async move {
+            Ok(ddl::call(source.engine, &object, &source.parameters(&db, &object).await?))
+        };
+        self.script(place, write, cx);
+    }
+
+    /// Opens scripts from a dialog on the connection it was opened for.
+    fn on_script(&self, server: i64, database: &SharedString, cx: &mut Context<Self>) -> OnScript {
+        let (this, database) = (cx.weak_entity(), database.clone());
+        Rc::new(move |sql, _, cx| {
+            let _ = this.update(cx, |this, cx| this.query(server, Some(&database), sql, false, cx));
+        })
+    }
+
+    fn new_table(&mut self, server: i64, database: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.connection(server).map(|c| c.engine).unwrap_or_default();
+        let on_script = self.on_script(server, database, cx);
+        let designer = cx.new(|cx| Designer::new(engine, None, on_script, window, cx));
+        designer::open_dialog(designer, window, cx);
+    }
+
+    fn design_table(&mut self, place: &Place, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(catalog) = self.catalog_of(place.server, cx) else { return };
+        let on_script = self.on_script(place.server, &place.database, cx);
+        let place = place.clone();
+        let (source, objects) = catalog.update(cx, |c, cx| (c.source.clone(), c.objects(&place.database, cx)));
+        cx.spawn_in(window, async move |this, cx| {
+            let objects = objects.await.unwrap_or_default();
+            let design = match objects.iter().find(|o| o.id == place.id) {
+                Some(object) => source.design(&place.database, object).await,
+                None => Err("The table no longer exists.".into()),
+            };
+            let _ = this.update_in(cx, |_, window, cx| match design {
+                Ok(table) => {
+                    let designer = cx.new(|cx| Designer::new(source.engine, Some(table), on_script, window, cx));
+                    designer::open_dialog(designer, window, cx);
+                }
+                Err(e) => cx.emit(ExplorerEvent::Problem(e)),
+            });
+        })
+        .detach();
+    }
+
+    fn generate_scripts(
+        &mut self,
+        server: i64,
+        database: &SharedString,
+        folder: Option<Folder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(catalog) = self.catalog_of(server, cx) else { return };
+        let (on_script, database) = (self.on_script(server, database, cx), database.clone());
+        let (source, objects) = catalog.update(cx, |c, cx| (c.source.clone(), c.objects(&database, cx)));
+        cx.spawn_in(window, async move |this, cx| {
+            let objects = objects.await;
+            let _ = this.update_in(cx, |_, window, cx| match objects {
+                Ok(objects) => {
+                    let objects = objects.iter().filter(|o| !o.system).cloned().collect();
+                    let form = cx.new(|cx| {
+                        ScriptDialog::new(source, database.to_string(), objects, folder, on_script, window, cx)
+                    });
+                    script_dialog::open_dialog(form, window, cx);
+                }
+                Err(e) => cx.emit(ExplorerEvent::Problem(e.to_string())),
+            });
+        })
+        .detach();
+    }
+
+    fn menu(
+        this: WeakEntity<Self>,
+        node: &Node,
+        mut menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        type Action = Rc<dyn Fn(&mut Explorer, &mut Window, &mut Context<Explorer>)>;
+        let item = move |label: &'static str, action: Action| {
             let this = this.clone();
-            PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                let _ = this.update(cx, |this, cx| action(this, cx));
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| action(this, window, cx));
             })
         };
         if let Node::Object { server, database, id, name, folder } = node {
-            let (server, id) = (*server, *id);
-            if matches!(folder, Folder::Tables | Folder::Views | Folder::Synonyms) {
-                let (database, name) = (database.clone(), name.clone());
+            use Folder::*;
+            let (folder, name) = (*folder, name.clone());
+            let place = Place { server: *server, database: database.clone(), id: *id };
+            let at = |action: fn(&mut Explorer, &Place, &mut Window, &mut Context<Explorer>)| -> Action {
+                let place = place.clone();
+                Rc::new(move |this, window, cx| action(this, &place, window, cx))
+            };
+            if matches!(folder, Tables | Views | Synonyms) {
+                let (place, name) = (place.clone(), name.clone());
                 menu = menu.item(item(
                     "Select Top 1000 Rows",
-                    Rc::new(move |this, cx| {
-                        let engine = this.connection(server).map(|c| c.engine).unwrap_or_default();
-                        this.query(server, Some(&database), engine.select_top(&name), true, cx)
+                    Rc::new(move |this, _, cx| {
+                        let engine = this.connection(place.server).map(|c| c.engine).unwrap_or_default();
+                        this.query(place.server, Some(&place.database), engine.select_top(&name), true, cx)
                     }),
                 ));
             }
-            if matches!(folder, Folder::Views | Folder::Procedures | Folder::Functions | Folder::Packages) {
-                let database = database.clone();
-                menu = menu.item(item(
-                    "Open Definition",
-                    Rc::new(move |this, cx| this.open_definition(server, database.clone(), id, cx)),
-                ));
+            if folder == Tables {
+                menu = menu.item(item("Design…", at(|this, place, window, cx| this.design_table(place, window, cx))));
             }
-            let name = name.clone();
+            if matches!(folder, Views | Procedures | Functions | Packages) {
+                menu = menu.item(item("Open Definition", at(|this, place, _, cx| this.open_definition(place, cx))));
+            }
+            if matches!(folder, Procedures | Functions) {
+                menu = menu.item(item("Execute…", at(|this, place, _, cx| this.script_call(place, cx))));
+            }
+            let mut scripts = vec![
+                ("CREATE", at(|this, place, _, cx| this.script_as(place, true, false, cx))),
+                ("DROP", at(|this, place, _, cx| this.script_as(place, false, true, cx))),
+                ("DROP and CREATE", at(|this, place, _, cx| this.script_as(place, true, true, cx))),
+            ];
+            if matches!(folder, Tables | Views) {
+                scripts.push(("SELECT", at(|this, place, _, cx| this.script_template(place, Template::Select, cx))));
+            }
+            if folder == Tables {
+                scripts.push(("INSERT", at(|this, place, _, cx| this.script_template(place, Template::Insert, cx))));
+                scripts.push(("UPDATE", at(|this, place, _, cx| this.script_template(place, Template::Update, cx))));
+                scripts.push(("DELETE", at(|this, place, _, cx| this.script_template(place, Template::Delete, cx))));
+            }
+            let script_item = item.clone();
+            menu = menu.submenu("Script as", window, cx, move |menu, _, _| {
+                scripts.iter().fold(menu, |menu, (label, action)| {
+                    let menu = if *label == "SELECT" { menu.separator() } else { menu };
+                    menu.item(script_item(label, action.clone()))
+                })
+            });
             menu = menu
                 .item(item(
                     "Copy Name",
-                    Rc::new(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.to_string()))),
+                    Rc::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.to_string()))),
                 ))
                 .separator();
         }
         let Some(server) = node.server() else { return menu };
-        let database = match node {
-            Node::Database(_, db) | Node::Folder(_, db, _) | Node::Object { database: db, .. } => Some(db.clone()),
-            _ => None,
+        let (database, folder) = match node {
+            Node::Database(_, db) => (Some(db.clone()), None),
+            Node::Folder(_, db, folder) => (Some(db.clone()), Some(*folder)),
+            Node::Object { database: db, .. } => (Some(db.clone()), None),
+            _ => (None, None),
         };
+        if let (Node::Database(..) | Node::Folder(..), Some(database)) = (node, &database) {
+            if folder.is_none_or(|f| f == Folder::Tables) {
+                let database = database.clone();
+                menu = menu.item(item(
+                    "New Table…",
+                    Rc::new(move |this, window, cx| this.new_table(server, &database, window, cx)),
+                ));
+            }
+            let database = database.clone();
+            menu = menu
+                .item(item(
+                    "Generate Scripts…",
+                    Rc::new(move |this, window, cx| this.generate_scripts(server, &database, folder, window, cx)),
+                ))
+                .separator();
+        }
         menu = menu.item(item(
             "New Query",
-            Rc::new(move |this, cx| this.query(server, database.as_ref(), String::new(), false, cx)),
+            Rc::new(move |this, _, cx| this.query(server, database.as_ref(), String::new(), false, cx)),
         ));
         menu = menu.item(item(
             "Refresh",
-            Rc::new(move |this, cx| {
+            Rc::new(move |this, _, cx| {
                 if let Some(catalog) = this.catalog_of(server, cx) {
                     catalog.update(cx, |c, cx| c.refresh(cx));
                 }
@@ -443,7 +614,7 @@ impl Explorer {
         ));
         if let Node::Server(_) = node {
             let event = |make: fn(SavedConnection) -> ExplorerEvent| -> Action {
-                Rc::new(move |this, cx| {
+                Rc::new(move |this, _, cx| {
                     if let Some(c) = this.connection(server).cloned() {
                         cx.emit(make(c));
                     }
@@ -498,7 +669,7 @@ impl Explorer {
             }))
             .child(div().truncate().child(row.label.clone()))
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(row.detail.clone()))
-            .context_menu(move |menu, _, _| Self::menu(this.clone(), &node, menu))
+            .context_menu(move |menu, window, cx| Self::menu(this.clone(), &node, menu, window, cx))
             .into_any_element()
     }
 }
@@ -594,6 +765,32 @@ impl Explorer {
     pub fn click_label(&mut self, label: &str, double: bool, cx: &mut Context<Self>) {
         let row = self.rows.iter().find(|r| r.label == label).unwrap_or_else(|| panic!("no row {label}")).clone();
         self.click(row, double, cx);
+    }
+
+    /// The place of the first object with this label.
+    fn place(&self, label: &str) -> Place {
+        let place = self.rows.iter().filter(|r| r.label == label).find_map(|r| match &r.node {
+            Node::Object { server, database, id, .. } => Some(Place { server: *server, database: database.clone(), id: *id }),
+            _ => None,
+        });
+        place.unwrap_or_else(|| panic!("no object {label}"))
+    }
+
+    pub fn open_script(&mut self, label: &str, create: bool, drop: bool, cx: &mut Context<Self>) {
+        self.script_as(&self.place(label), create, drop, cx);
+    }
+
+    pub fn open_call(&mut self, label: &str, cx: &mut Context<Self>) {
+        self.script_call(&self.place(label), cx);
+    }
+
+    pub fn open_design(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.design_table(&self.place(label), window, cx);
+    }
+
+    pub fn open_generator(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.place(label);
+        self.generate_scripts(place.server, &place.database, None, window, cx);
     }
 
     pub fn selected_label(&self) -> Option<String> {

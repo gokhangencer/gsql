@@ -27,6 +27,9 @@ pub enum ObjectKind {
     /// A group of routines in Oracle.
     Package,
     Synonym,
+    Sequence,
+    /// An alias, table, enumeration, domain or object type.
+    Type,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,7 +80,7 @@ impl Catalog {
         Self { engine, requests }
     }
 
-    async fn fetch(&self, database: Option<&str>, sql: String) -> Reply {
+    pub(super) async fn fetch(&self, database: Option<&str>, sql: String) -> Reply {
         let closed = || "The metadata connection was closed.".to_string();
         // PostgreSQL connections cannot look into other databases.
         let database = database.filter(|_| self.engine == Engine::Postgres).map(str::to_string);
@@ -215,6 +218,8 @@ fn read_objects(set: &ResultSet) -> Vec<DbObject> {
             "IF" | "TF" | "FT" => ObjectKind::TableFunction,
             "PK" => ObjectKind::Package,
             "SN" => ObjectKind::Synonym,
+            "SO" => ObjectKind::Sequence,
+            "TY" => ObjectKind::Type,
             _ => ObjectKind::ScalarFunction,
         };
         Some(DbObject {

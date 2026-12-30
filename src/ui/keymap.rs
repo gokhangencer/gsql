@@ -13,6 +13,7 @@ actions!(
         ShowExplorer, ShowFiles, ShowSuggestions, RefreshMetadata,
         ToggleBookmark, NextBookmark, PrevBookmark,
         CopyWithHeaders, SelectAllCells, ExtendUp, ExtendDown, ExtendLeft, ExtendRight,
+        NextPage, PrevPage,
         EditCell, SaveChanges, AddRow, DeleteRow, NextCell, PrevCell,
         ShowGit, CommitChanges
     ]
@@ -63,6 +64,8 @@ const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("ExtendDown", GRID, &["shift-down"]),
     ("ExtendLeft", GRID, &["shift-left"]),
     ("ExtendRight", GRID, &["shift-right"]),
+    ("NextPage", RESULTS, &["alt-pagedown"]),
+    ("PrevPage", RESULTS, &["alt-pageup"]),
     ("EditCell", RESULTS, &["f2", "enter"]),
     ("AddRow", RESULTS, &["insert"]),
     ("DeleteRow", RESULTS, &["delete"]),

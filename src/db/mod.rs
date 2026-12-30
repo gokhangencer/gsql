@@ -1,9 +1,12 @@
 //! Engine-neutral session protocol. Each query tab owns one session, like a query window in SSMS.
 pub mod batch;
 pub mod catalog;
+pub mod ddl;
+pub mod design;
 pub mod engine;
 pub mod mssql;
 mod mssql_catalog;
+mod mssql_ddl;
 mod mssql_log;
 mod mssql_value;
 mod mysql;
@@ -11,6 +14,7 @@ mod mysql_catalog;
 mod oracle;
 mod oracle_catalog;
 mod pg_catalog;
+mod pg_ddl;
 mod postgres;
 pub mod prerequisite;
 pub mod result;

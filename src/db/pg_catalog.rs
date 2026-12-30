@@ -9,20 +9,40 @@ pub fn databases() -> String {
         .into()
 }
 
-/// Aggregates are left out: they have no source to show and rarely matter.
+/// Aggregates are left out: they have no source to show and rarely matter. So are sequences that belong to a column.
+/// What an extension brought along counts as part of the system.
 pub fn objects() -> String {
-    "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('v', 'm') THEN 'V' ELSE 'U' END, c.oid,
-        CASE WHEN n.nspname IN ('pg_catalog', 'information_schema') THEN 1 ELSE 0 END
-     FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-     WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND n.nspname !~ '^pg_(toast|temp)'
-     UNION ALL
-     SELECT n.nspname, p.proname,
-        CASE WHEN p.prokind = 'p' THEN 'P' WHEN p.proretset THEN 'TF' ELSE 'FN' END, p.oid, 0
-     FROM pg_catalog.pg_proc AS p JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
-     WHERE p.prokind IN ('f', 'p', 'w') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-        AND n.nspname !~ '^pg_(toast|temp)'
-     ORDER BY 1, 2"
-        .into()
+    let extension = |class: &str, id: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.{class}'::regclass AND d.objid = {id} AND d.deptype = 'e')"
+        )
+    };
+    format!(
+        "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('v', 'm') THEN 'V' WHEN c.relkind = 'S' THEN 'SO' ELSE 'U' END,
+            c.oid::int8, CASE WHEN n.nspname IN ('pg_catalog', 'information_schema') OR {} THEN 1 ELSE 0 END
+         FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') AND n.nspname !~ '^pg_(toast|temp)'
+            AND NOT (c.relkind = 'S' AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS d
+                WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i')))
+         UNION ALL
+         SELECT n.nspname, p.proname,
+            CASE WHEN p.prokind = 'p' THEN 'P' WHEN p.proretset THEN 'TF' ELSE 'FN' END, p.oid::int8,
+            CASE WHEN {} THEN 1 ELSE 0 END
+         FROM pg_catalog.pg_proc AS p JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+         WHERE p.prokind IN ('f', 'p', 'w') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+            AND n.nspname !~ '^pg_(toast|temp)'
+         UNION ALL
+         SELECT n.nspname, t.typname, 'TY', -t.oid::int8, CASE WHEN {} THEN 1 ELSE 0 END
+         FROM pg_catalog.pg_type AS t JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+         LEFT JOIN pg_catalog.pg_class AS c ON c.oid = t.typrelid
+         WHERE (t.typtype IN ('e', 'd') OR c.relkind = 'c') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+            AND n.nspname !~ '^pg_(toast|temp)'
+         ORDER BY 1, 2",
+        extension("pg_class", "c.oid"),
+        extension("pg_proc", "p.oid"),
+        extension("pg_type", "t.oid"),
+    )
 }
 
 pub fn columns(object: &DbObject) -> String {

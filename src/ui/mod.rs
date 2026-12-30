@@ -4,6 +4,7 @@ mod bookmarks;
 mod catalog;
 mod completion;
 mod connect;
+mod designer;
 mod engine_icon;
 mod explorer;
 mod file_tree;
@@ -12,6 +13,7 @@ pub mod keymap;
 mod palette;
 mod query_tab;
 mod results;
+mod script_dialog;
 mod selection;
 mod target;
 #[cfg(test)]
@@ -1269,7 +1271,7 @@ impl Workspace {
         if let Some(selected) = &tab.selected {
             bar = bar.right(selected.clone());
         }
-        bar.right(format!("{} rows", tab.rows))
+        bar.right(format!("{}{} rows", tab.rows, if tab.has_more(cx) { "+" } else { "" }))
             .right(format!("Ln {}, Col {}", position.line + 1, position.character + 1))
     }
 }

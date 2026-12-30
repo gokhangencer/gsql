@@ -8,7 +8,7 @@ use gpui_component::{Root, WindowExt as _};
 use super::{Link, QueryTab, Workspace, connect::ConnectForm, keymap};
 use crate::{
     git::{Staged, tests::Repository},
-    db::{Auth, ConnectOptions, Engine},
+    db::{Auth, ConnectOptions, Engine, MessageKind},
     store::{SavedConnection, Store},
 };
 
@@ -1151,4 +1151,251 @@ fn a_connection_has_a_color_and_tabs_say_where_they_are(cx: &mut TestAppContext)
         text,
         ["Connection: Prod", "Server: nowhere.invalid:1521/x (Oracle)", "Schema: APP", "User: gsql_no_such_user", "State: Not connected"]
     );
+}
+
+#[gpui::test]
+fn objects_are_scripted_and_designed(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let saved = SavedConnection { server: r"(localdb)\MSSQLLocalDB".into(), encrypt: true, ..Default::default() };
+    let saved = SavedConnection { id: store.save_connection(&saved, 1).unwrap(), ..saved };
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    let explorer = w.read_with(cx, |w, _| w.explorer.clone());
+    let db = format!("gsql_menu_{}", std::process::id());
+    let script = |sql: &str, cx: &mut VisualTestContext| {
+        w.update_in(cx, |w, window, cx| drop(w.new_query("", window, cx)));
+        wait(cx, "connection", |cx| active(&w, cx).read_with(cx, |t, _| t.link == Link::Online));
+        cx.simulate_keystrokes("ctrl-a");
+        active(&w, cx).update_in(cx, |t, window, cx| t.editor.update(cx, |e, cx| e.replace(sql.to_string(), window, cx)));
+        run(&w, "f5", cx).read_with(cx, |t, _| t.messages.iter().map(|m| m.1.to_string()).collect::<Vec<_>>().join("\n"))
+    };
+    // The script of the next action.
+    let opened = |start: &str, cx: &mut VisualTestContext| {
+        wait(cx, start, |cx| text(&w, cx).starts_with(start));
+        let tab = active(&w, cx);
+        assert_eq!(tab.read_with(cx, |t, _| t.options.clone().unwrap().database), db);
+        text(&w, cx)
+    };
+    script(&format!("CREATE DATABASE {db};\nGO\nUSE {db};\nGO\nCREATE TABLE Pet (Id int PRIMARY KEY);\nGO\nCREATE PROC Feed @n int AS SELECT 1;"), cx);
+    let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for label in [saved.server.as_str(), &db, "Tables", "Procedures"] {
+            wait(cx, label, |cx| explorer.read_with(cx, |e, _| e.labels().iter().any(|l| l == label)));
+            explorer.update(cx, |e, cx| e.click_label(label, false, cx));
+        }
+        wait(cx, "objects", |cx| explorer.read_with(cx, |e, _| e.labels().iter().any(|l| l == "dbo.Feed")));
+
+        explorer.update(cx, |e, cx| e.open_script("dbo.Pet", true, false, cx));
+        assert!(opened("CREATE TABLE dbo.Pet", cx).contains("Id int NOT NULL"));
+        explorer.update(cx, |e, cx| e.open_script("dbo.Pet", false, true, cx));
+        assert_eq!(opened("DROP", cx), "DROP TABLE dbo.Pet;\n");
+        explorer.update(cx, |e, cx| e.open_call("dbo.Feed", cx));
+        assert_eq!(opened("EXEC", cx), "EXEC dbo.Feed\n    @n = <@n, int>;\n");
+
+        // Everything is chosen at first; Enter writes the script.
+        explorer.update_in(cx, |e, window, cx| e.open_generator("dbo.Pet", window, cx));
+        wait(cx, "dialog", |cx| cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("enter");
+        let all = opened("CREATE TABLE dbo.Pet", cx);
+        assert!(all.contains("CREATE PROC Feed"), "{all}");
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        // The name has the focus; Enter adds a column whose name is typed next.
+        explorer.update_in(cx, |e, window, cx| e.open_design("dbo.Pet", window, cx));
+        wait(cx, "dialog", |cx| cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Nick");
+        // Escape does not throw this away.
+        cx.simulate_keystrokes("escape");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("varchar(9)");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("write-script").expect("the button").center();
+        cx.simulate_click(button, Modifiers::default());
+        assert_eq!(opened("ALTER", cx), "ALTER TABLE dbo.Pet ADD Nick varchar(9) NULL;\n");
+        let tab = run(&w, "f5", cx);
+        assert!(tab.read_with(cx, |t, _| !t.messages.iter().any(|m| m.0 == crate::db::MessageKind::Error)));
+    }));
+    let left = script(&format!("USE master; ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db};"), cx);
+    if let Err(panic) = check {
+        eprintln!("cleanup: {left}");
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The page, the loaded rows, whether there are more, and the first and last value on the page.
+fn page(tab: &Entity<QueryTab>, cx: &mut VisualTestContext) -> (usize, usize, bool, String, String) {
+    tab.read_with(cx, |t, cx| {
+        let grid = t.results[t.active_result].read(cx).delegate();
+        let value = |line| grid.value(grid.row_at(line), 0).unwrap_or_default().to_string();
+        (grid.page(), grid.total_rows(), grid.more, value(0), value(grid.shown_rows() - 1))
+    })
+}
+
+fn turn(tab: &Entity<QueryTab>, keys: &str, cx: &mut VisualTestContext) {
+    tab.update_in(cx, |t, window, cx| t.focus_results(window, cx));
+    cx.simulate_keystrokes(keys);
+    wait(cx, "page", |cx| tab.read_with(cx, |t, _| !t.is_running()));
+}
+
+fn replace_text(tab: &Entity<QueryTab>, sql: &str, cx: &mut VisualTestContext) {
+    let sql = sql.to_string();
+    tab.update_in(cx, |t, window, cx| {
+        t.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
+        t.focus_editor(window, cx);
+    });
+}
+
+const NUMBERS: &str = "from sys.all_columns a cross join sys.all_columns b cross join sys.all_columns c";
+
+#[gpui::test]
+fn results_are_read_and_shown_in_pages(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    // Far too many rows to read them all.
+    let tab = active(&w, cx);
+    replace_text(&tab, &format!("select row_number() over (order by (select 1)) n {NUMBERS}"), cx);
+    run(&w, "f5", cx);
+    let (ix, loaded, more, first, last) = page(&tab, cx);
+    assert_eq!((ix, more, first.as_str(), last.as_str()), (0, true, "1", "500"));
+    assert!(loaded % 500 == 0 && loaded < 20_000, "{loaded}");
+    tab.read_with(cx, |t, _| {
+        assert_eq!(t.active_result, 0);
+        assert!(t.messages.iter().all(|m| m.0 == MessageKind::Info && !m.1.contains("cancelled")), "{:?}", t.messages);
+    });
+    let history = store.search_history("", 10).unwrap();
+    assert_eq!((history.len(), history[0].outcome.as_str()), (1, "ok"));
+
+    turn(&tab, "alt-pagedown", cx);
+    // Turning may have read more already, when the first run was stopped after a single page.
+    let (ix, loaded, _, first, last) = page(&tab, cx);
+    assert_eq!((ix, first.as_str(), last.as_str()), (1, "501", "1000"));
+    turn(&tab, "alt-pageup", cx);
+    assert_eq!(page(&tab, cx).0, 0);
+    // Past what is loaded, the query runs again, which is not another entry in the history.
+    tab.update(cx, |t, cx| t.show_page(loaded / 500, cx));
+    assert!(tab.read_with(cx, |t, _| t.is_running()));
+    wait(cx, "more rows", |cx| tab.read_with(cx, |t, _| !t.is_running()));
+    let (ix, now, more, first, _) = page(&tab, cx);
+    assert_eq!((ix, more, first), (loaded / 500, true, (loaded + 1).to_string()));
+    assert!(now > loaded);
+    assert_eq!(store.search_history("", 10).unwrap().len(), 1);
+
+    // A result that ends is read to its end, also in an open transaction, which stopping could undo.
+    replace_text(&tab, "select top 1203 row_number() over (order by (select 1)) n from sys.all_columns", cx);
+    run(&w, "f5", cx);
+    turn(&tab, "alt-pagedown alt-pagedown alt-pagedown", cx);
+    assert_eq!(page(&tab, cx), (2, 1203, false, "1001".into(), "1203".into()));
+    replace_text(&tab, "begin tran", cx);
+    run(&w, "f5", cx);
+    replace_text(&tab, "select top 30000 row_number() over (order by (select 1)) n from sys.all_columns a cross join sys.all_columns b", cx);
+    run(&w, "f5", cx);
+    let (_, loaded, more, ..) = page(&tab, cx);
+    assert_eq!((loaded, more), (30_000, false));
+    replace_text(&tab, "select @@trancount; rollback", cx);
+    run(&w, "f5", cx);
+    assert_eq!(cell(&tab, 0, cx).as_deref(), Some("1"));
+}
+
+#[gpui::test]
+fn rows_on_other_pages_are_edited_and_exported(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    connect(&w, cx);
+    let db = format!("gsql_test_pages{}", std::process::id());
+    let tab = active(&w, cx);
+    let script = |sql: &str, cx: &mut VisualTestContext| {
+        replace_text(&tab, sql, cx);
+        run(&w, "f5", cx);
+    };
+    script(&format!("CREATE DATABASE {db};"), cx);
+    let file = std::env::temp_dir().join(format!("{db}.csv"));
+    let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        script(&format!("USE {db};"), cx);
+        script(
+            "CREATE TABLE T (Id int PRIMARY KEY, Name varchar(20));
+            INSERT T SELECT TOP 30000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 'x' FROM sys.all_columns a CROSS JOIN sys.all_columns b;",
+            cx,
+        );
+        script("SELECT * FROM T ORDER BY Id", cx);
+        assert!(page(&tab, cx).2);
+        turn(&tab, "alt-pagedown", cx);
+        // The third line of the second page.
+        tab.update(cx, |t, cx| t.results[0].update(cx, |g, cx| g.set_selected_cell(2, 2, cx)));
+        cx.simulate_keystrokes("f2");
+        wait(cx, "editor", |cx| tab.read_with(cx, |t, cx| t.results[0].read(cx).delegate().editor.is_some()));
+        cx.simulate_input("changed");
+        cx.simulate_keystrokes("enter");
+        // Reading more would lose the change.
+        tab.update(cx, |t, cx| t.show_page(1000, cx));
+        assert!(tab.read_with(cx, |t, cx| !t.is_running() && t.has_edits(cx)));
+        tab.update(cx, |t, cx| t.store_changes(cx));
+        wait(cx, "save", |cx| tab.read_with(cx, |t, _| !t.is_running()));
+        assert!(!tab.read_with(cx, |t, cx| t.has_edits(cx)));
+
+        // An export has all rows, not only those that were read.
+        tab.update_in(cx, |t, window, cx| t.export(crate::export::Format::Csv, window, cx));
+        wait(cx, "all rows", |cx| cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        wait(cx, "export", |cx| tab.read_with(cx, |t, _| t.exporting.is_none()));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), 30_001);
+        assert!(text.contains("503,changed"));
+        assert_eq!(page(&tab, cx).1, 30_000);
+        script("SELECT Id FROM T WHERE Name = 'changed'", cx);
+        assert_eq!(cell(&tab, 0, cx).as_deref(), Some("503"));
+    }));
+    let _ = std::fs::remove_file(&file);
+    tab.update(cx, |t, cx| t.discard_edits(cx));
+    script(&format!("USE master; ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db};"), cx);
+    if let Err(panic) = check {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Stopping early goes through another connection in these engines. Needs the variables of the other tests.
+#[gpui::test]
+#[ignore]
+fn other_engines_stop_after_the_first_pages(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    cx.executor().allow_parking();
+    let tab = active(&w, cx);
+    let series = "with recursive n (i) as (select 1 union all select i + 1 from n where i < 900)";
+    for (engine, variable, user) in [(Engine::Postgres, "GSQL_TEST_PG", "postgres"), (Engine::MySql, "GSQL_TEST_MYSQL", "root")] {
+        let password = std::env::var(format!("{variable}_PASSWORD")).unwrap_or_default();
+        let options = ConnectOptions {
+            engine,
+            server: std::env::var(variable).expect(variable),
+            database: String::new(),
+            auth: Auth::Sql { user: user.into(), password },
+            encrypt: false,
+            trust_cert: false,
+        };
+        tab.update_in(cx, |t, window, cx| t.connect(options, window, cx));
+        wait(cx, "connection", |cx| tab.read_with(cx, |t, _| t.link == Link::Online));
+        // The common table expression has a column list, which could be a call, so this one is read to the end.
+        replace_text(&tab, &format!("{series} select i from n order by i"), cx);
+        run(&w, "f5", cx);
+        assert_eq!(page(&tab, cx), (0, 900, false, "1".into(), "500".into()), "{engine:?}");
+        let numbers = "with recursive n as (select 1 i union all select i + 1 from n where i < 900)";
+        replace_text(&tab, &format!("{numbers} select a.i from n a cross join n b cross join n c"), cx);
+        run(&w, "f5", cx);
+        let (_, loaded, more, ..) = page(&tab, cx);
+        assert!(more && loaded < 50_000, "{engine:?} {loaded}");
+        tab.read_with(cx, |t, _| {
+            assert!(t.link == Link::Online, "{engine:?}");
+            assert!(t.messages.iter().all(|m| m.0 == MessageKind::Info), "{engine:?} {:?}", t.messages);
+        });
+        tab.update(cx, |t, cx| t.show_page(loaded / 500, cx));
+        wait(cx, "more rows", |cx| tab.read_with(cx, |t, _| !t.is_running()));
+        assert_eq!(page(&tab, cx).0, loaded / 500, "{engine:?}");
+    }
 }

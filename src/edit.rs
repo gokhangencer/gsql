@@ -49,6 +49,65 @@ const VALUES: &[&str] = &[
     "LOCALTIMESTAMP", "SYSDATE", "SYSTIMESTAMP", "LEVEL", "ROWNUM", "ROWID", "UID",
 ];
 
+/// Words that make a script more than a query, or a query that changes something.
+const ACTIONS: &[&str] = &[
+    "ALTER", "BACKUP", "BEGIN", "CALL", "CLOSE", "COMMIT", "CREATE", "DBCC", "DEALLOCATE", "DECLARE", "DELETE", "DENY", "DROP",
+    "EXEC", "EXECUTE", "GO", "GOTO", "GRANT", "INSERT", "INTO", "KILL", "MERGE", "OPEN", "OPENQUERY", "PRINT", "RAISERROR", "RESTORE",
+    "RETURN", "REVOKE", "ROLLBACK", "SAVE", "SET", "THROW", "TRUNCATE", "UPDATE", "USE", "WAITFOR", "WHILE",
+];
+
+/// Functions known to change nothing. Others may, except in SQL Server, and stopping the query would undo that.
+const HARMLESS: &[&str] = &[
+    "ABS", "AVG", "CAST", "CEIL", "CEILING", "CHAR_LENGTH", "COALESCE", "CONCAT", "CONVERT", "COUNT", "DATE", "DATE_FORMAT",
+    "DATE_TRUNC", "DENSE_RANK", "EXTRACT", "FIRST_VALUE", "FLOOR", "GENERATE_SERIES", "GREATEST", "GROUP_CONCAT", "IF",
+    "IFNULL", "LAG", "LAST_VALUE", "LEAD", "LEAST", "LEFT", "LENGTH", "LISTAGG", "LOWER", "LTRIM", "MAX", "MIN", "MOD", "MONTH",
+    "NOW", "NULLIF", "NVL", "NVL2", "POWER", "RANK", "REPLACE", "RIGHT", "ROUND", "ROW_NUMBER", "RTRIM", "STRING_AGG",
+    "SUBSTR", "SUBSTRING", "SUM", "TO_CHAR", "TO_DATE", "TO_NUMBER", "TO_TIMESTAMP", "TRIM", "TRUNC", "UPPER", "YEAR",
+];
+
+/// Whether the script is one query and nothing else, so that it can be stopped early and run again without harm.
+/// When in doubt it is not.
+pub fn is_single_query(engine: Engine, sql: &str) -> bool {
+    if engine == Engine::MySql && sql.contains("/*!") {
+        return false;
+    }
+    let mut tokens = tokenize(engine, sql, None);
+    tokens.retain(|t| !matches!(t.kind, Kind::Opaque { .. }));
+    while tokens.last().is_some_and(|t| {
+        t.kind == Kind::Symbol(b';')
+            || (engine == Engine::SqlServer && t.is("GO"))
+            || (engine == Engine::Oracle && t.kind == Kind::Symbol(b'/'))
+    }) {
+        tokens.pop();
+    }
+    let with = tokens.first().is_some_and(|t| t.is("WITH"));
+    if !with && !tokens.first().is_some_and(|t| t.is("SELECT")) {
+        return false;
+    }
+    // SQL Server needs no semicolon between statements, so a second SELECT has to be part of the first.
+    let (mut depth, mut starts) = (0i32, 0);
+    for (ix, t) in tokens.iter().enumerate() {
+        match t.kind {
+            Kind::Symbol(b'(') => {
+                let called = ix.checked_sub(1).map(|ix| &tokens[ix]).filter(|t| t.is_name());
+                if engine != Engine::SqlServer && called.is_some_and(|t| !t.is_any(HARMLESS)) {
+                    return false;
+                }
+                depth += 1;
+            }
+            Kind::Symbol(b')') => depth -= 1,
+            Kind::Symbol(b';') => return false,
+            _ if t.is_any(ACTIONS) || (engine == Engine::SqlServer && t.is("IF")) => return false,
+            _ if t.is("SELECT") && depth == 0 => {
+                let combined = ix > 0 && tokens[ix - 1].is_any(&["UNION", "ALL", "DISTINCT", "EXCEPT", "INTERSECT", "MINUS"]);
+                starts += usize::from(!combined);
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && starts == 1
+}
+
 /// Reads the table and the select list of a query, or says why its result cannot be edited.
 pub fn source(engine: Engine, sql: &str) -> Result<Source, &'static str> {
     let is_comment = |t: &Token| {
@@ -553,6 +612,41 @@ mod tests {
 
     fn table(engine: Engine, sql: &str) -> Option<String> {
         source(engine, sql).ok().map(|s| s.table)
+    }
+
+    #[test]
+    fn only_a_lone_query_may_be_stopped_early() {
+        let single = |sql| is_single_query(Engine::SqlServer, sql);
+        for sql in [
+            "select * from t",
+            "-- all\nSELECT * FROM t WHERE a = 'delete; x' ORDER BY 1 OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY;\nGO\n",
+            "SELECT [set], (SELECT MAX(b) FROM u) FROM t UNION ALL SELECT 1, 2",
+            "WITH a AS (SELECT 1 x), b AS (SELECT 2 y) SELECT * FROM a, b",
+        ] {
+            assert!(single(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "SELECT 1 SELECT 2",
+            "SELECT 1; SELECT 2",
+            "SELECT * INTO #t FROM u",
+            "SELECT 1 UPDATE t SET a = 1",
+            "WITH a AS (SELECT 1 x) SELECT * FROM f(1) DELETE t",
+            "WITH a AS (SELECT 1 x) DELETE a",
+            "WITH a AS (SELECT 1 x) SELECT * FROM f(1) SELECT 2",
+            "SELECT 1\nGO\nSELECT 2",
+            "EXEC p",
+            "UPDATE t SET a = 1",
+        ] {
+            assert!(!single(sql), "{sql}");
+        }
+        assert!(!is_single_query(Engine::Postgres, "select * from t for update"));
+        assert!(!is_single_query(Engine::Postgres, "with d as (delete from t returning *) select * from d"));
+        // The function may store something.
+        assert!(!is_single_query(Engine::Postgres, "select archive(id) from t"));
+        assert!(single("select dbo.price(id) from t"));
+        assert!(is_single_query(Engine::Oracle, "select upper(a), count(*) from t where b in (1, 2) group by a"));
+        assert!(is_single_query(Engine::MySql, "select if(a, 1, 2) from t limit 3"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::{
 };
 
 /// Written as hex, because the meaning of a backslash in a string depends on the server's settings.
-fn literal(text: &str) -> String {
+pub(super) fn literal(text: &str) -> String {
     let mut out = String::from("_utf8mb4 ");
     super::push_hex(&mut out, text.as_bytes());
     if text.is_empty() { "''".into() } else { out }
@@ -64,5 +64,54 @@ pub fn to_script(object: &DbObject, source: &str) -> String {
     };
     // Routines cannot be replaced in place.
     let name = Engine::MySql.quote(&object.name);
-    format!("DROP {kind} IF EXISTS {name};\nDELIMITER $$\n{source}$$\nDELIMITER ;\n")
+    format!("DROP {kind} IF EXISTS {name};\n{}", delimited(source))
+}
+
+/// Without the database in front of the names, so that the script also runs in another one. MySQL leaves it out where
+/// it is the current database.
+pub fn show_create(database: &str, object: &DbObject) -> (String, usize) {
+    let (sql, column) = if object.kind == ObjectKind::Table {
+        (format!("SHOW CREATE TABLE {}", Engine::MySql.quote(&object.name)), 1)
+    } else {
+        let (sql, column) = definition(database, object);
+        (sql.replacen(&format!("{}.", Engine::MySql.quote(database)), "", 1), column)
+    };
+    (format!("USE {}; {sql}", Engine::MySql.quote(database)), column)
+}
+
+/// Table and name of each trigger.
+pub fn triggers(database: &str) -> String {
+    format!(
+        "SELECT event_object_table, trigger_name FROM information_schema.triggers WHERE trigger_schema = {}
+         ORDER BY event_object_table, action_timing, event_manipulation, action_order",
+        literal(database)
+    )
+}
+
+pub fn show_trigger(database: &str, name: &str) -> String {
+    format!("USE {}; SHOW CREATE TRIGGER {}", Engine::MySql.quote(database), Engine::MySql.quote(name))
+}
+
+/// A source that contains semicolons.
+pub fn delimited(source: &str) -> String {
+    format!("DELIMITER $$\n{source}$$\nDELIMITER ;\n")
+}
+
+pub fn to_create(object: &DbObject, source: &str) -> String {
+    match object.kind {
+        ObjectKind::Table | ObjectKind::View => format!("{source};\n"),
+        _ => delimited(source),
+    }
+}
+
+pub fn parameters(database: &str, object: &DbObject) -> String {
+    format!(
+        "SELECT parameter_name, dtd_identifier, IF(parameter_mode IN ('OUT', 'INOUT'), 1, 0)
+         FROM information_schema.parameters
+         WHERE specific_schema = {} AND specific_name = {} AND ordinal_position > 0 AND routine_type = '{}'
+         ORDER BY ordinal_position",
+        literal(database),
+        literal(&object.name),
+        if object.kind == ObjectKind::Procedure { "PROCEDURE" } else { "FUNCTION" }
+    )
 }
