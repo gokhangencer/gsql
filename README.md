@@ -28,6 +28,7 @@ One file, no installation. Windows only for now.
 
 **Results**
 - Rows appear while the query runs; millions of rows with little memory; cancel at any time
+- Tabs that do not fit are in a menu at the end of the tab bar, with their connections
 - 500 rows per page: a plain `SELECT *` stops after the first pages, and more rows are read when you turn to them
 - Several results and messages per run, open transactions shown in the status bar
 - Cells can be edited and rows added or deleted; the statements are shown first and run in one transaction

@@ -37,6 +37,7 @@ use gpui_component::{
     resizable_panel,
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
+    menu::{DropdownMenu as _, PopupMenuItem},
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
@@ -100,6 +101,7 @@ pub struct Workspace {
     store: Arc<Store>,
     pub tabs: Vec<Entity<QueryTab>>,
     pub active: usize,
+    tab_scroll: ScrollHandle,
     closed: Vec<SavedTab>,
     /// Reused by single clicks in the history until it is edited or double-clicked.
     preview: Option<Entity<QueryTab>>,
@@ -179,6 +181,7 @@ impl Workspace {
             history_paused: store.setting(PAUSE_HISTORY).ok().flatten().as_deref() == Some("1"),
             store,
             tabs: Vec::new(),
+            tab_scroll: ScrollHandle::new(),
             active: 0,
             closed: Vec::new(),
             preview: None,
@@ -340,6 +343,7 @@ impl Workspace {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix;
+        self.tab_scroll.scroll_to_item(ix);
         self.diff = None;
         if let Some(tab) = self.active_tab() {
             tab.read(cx).editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
@@ -1180,8 +1184,67 @@ impl Workspace {
         lines
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Whether tabs are out of sight, as of the last frame.
+    fn tabs_overflow(&self) -> bool {
+        self.tab_scroll.max_offset().x > px(0.)
+    }
+
+    /// Lists all tabs with their connections.
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        Button::new("all-tabs").debug_selector(|| "all-tabs".into()).ghost().small().icon(IconName::ChevronDown).tooltip("All tabs").dropdown_menu(
+            move |menu, _, cx| {
+                let Some(workspace) = this.upgrade() else { return menu };
+                let workspace = workspace.read(cx);
+                workspace.tabs.iter().enumerate().fold(menu.scrollable(true).max_h(px(480.)), |menu, (ix, entity)| {
+                    let tab = entity.read(cx);
+                    let saved = workspace.connection_of(tab);
+                    let engine = tab.options.as_ref().map(|o| o.engine).or(saved.map(|c| c.engine));
+                    let title = format!("{}{}", tab.title, if tab.dirty && tab.path.is_some() { " •" } else { "" });
+                    let connection = saved.map_or(String::new(), |c| c.title().to_string());
+                    let (this, entity) = (this.clone(), entity.clone());
+                    // Not a check mark: the menu would scroll there at the first move of the mouse, under the pointer.
+                    let active = ix == workspace.active;
+                    menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            h_flex()
+                                .debug_selector(move || format!("all-tabs-{ix}"))
+                                .w_full()
+                                .gap_2()
+                                // Room for the scroll bar.
+                                .pr_3()
+                                .when(active, |row| row.font_weight(FontWeight::BOLD))
+                                .child(div().w(px(16.)).flex_shrink_0().children(engine.map(|engine| engine_icon(engine).small())))
+                                .child(div().max_w(px(320.)).truncate().child(title.clone()))
+                                .child(div().flex_1())
+                                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(connection.clone()))
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(ix) = this.tabs.iter().position(|tab| *tab == entity) {
+                                    this.activate(ix, window, cx);
+                                }
+                            });
+                        }),
+                    )
+                })
+            },
+        )
+    }
+
+    fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // The layout knows only afterwards whether the tabs fit. The button makes less room for them, never more, so
+        // this settles.
+        let overflow = self.tabs_overflow();
+        cx.on_next_frame(window, move |this, _, cx| {
+            if this.tabs_overflow() != overflow {
+                // The button would cover the end of the last tab.
+                this.tab_scroll.scroll_to_item(this.active);
+                cx.notify();
+            }
+        });
         TabBar::new("query-tabs")
+            .track_scroll(&self.tab_scroll)
             .selected_index(self.active)
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let tab = tab.read(cx);
@@ -1231,14 +1294,16 @@ impl Workspace {
                 )
             }))
             .suffix(
-                Button::new("new-tab")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .tooltip("New query (Ctrl+N)")
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.new_query("", w, cx);
-                    })),
+                h_flex().when(overflow, |row| row.child(self.render_tab_menu(cx))).child(
+                    Button::new("new-tab")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .tooltip("New query (Ctrl+N)")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.new_query("", w, cx);
+                        })),
+                ),
             )
             .on_click(cx.listener(|this, ix: &usize, w, cx| this.activate(*ix, w, cx)))
     }
@@ -1330,7 +1395,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let center = v_flex()
             .size_full()
-            .child(self.render_tabs(cx))
+            .child(self.render_tabs(window, cx))
             .map(|center| match &self.diff {
                 Some(diff) => center.child(div().flex_1().min_h_0().child(diff.clone())),
                 None => center

@@ -1406,3 +1406,48 @@ fn other_engines_stop_after_the_first_pages(cx: &mut TestAppContext) {
         assert_eq!(page(&tab, cx).0, loaded / 500, "{engine:?}");
     }
 }
+
+#[gpui::test]
+fn tabs_that_do_not_fit_are_in_a_menu(cx: &mut TestAppContext) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let (w, mut cx) = open(&store, cx);
+    let cx = &mut cx;
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..4 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    };
+    settle(cx);
+    assert!(cx.debug_bounds("all-tabs").is_none());
+    for _ in 0..30 {
+        cx.simulate_keystrokes("ctrl-n");
+    }
+    settle(cx);
+    let last = w.read_with(cx, |w, _| w.active);
+    assert!(last >= 30);
+    // The active tab is in sight, left of the button.
+    let sees = |ix: usize, cx: &mut VisualTestContext| {
+        let button = cx.debug_bounds("all-tabs").expect("the button");
+        let tab = cx.debug_bounds(Box::leak(format!("tab-{ix}").into_boxed_str())).unwrap();
+        tab.left() >= gpui::px(0.) && tab.right() <= button.left() + gpui::px(1.) && tab.left() < button.left()
+    };
+    assert!(sees(last, cx) && !sees(0, cx));
+    click("all-tabs", MouseButton::Left, Modifiers::default(), 1, cx);
+    settle(cx);
+    // The list must not move under the pointer.
+    let position = cx.debug_bounds("all-tabs-3").unwrap().center();
+    cx.simulate_event(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() });
+    settle(cx);
+    assert!(cx.debug_bounds("all-tabs-3").unwrap().contains(&position));
+    click("all-tabs-0", MouseButton::Left, Modifiers::default(), 1, cx);
+    settle(cx);
+    assert_eq!(w.read_with(cx, |w, _| w.active), 0);
+    assert!(sees(0, cx) && !sees(last, cx));
+    // The button goes when the tabs fit again.
+    for _ in 0..30 {
+        cx.simulate_keystrokes("ctrl-w");
+    }
+    settle(cx);
+    assert!(cx.debug_bounds("all-tabs").is_none());
+}
