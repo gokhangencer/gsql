@@ -37,6 +37,8 @@ One file, no installation. Windows only for now.
   shows their number and sum
 - Export to Excel and CSV
 
+![Two queries side by side on a live and a test database, each with its result](assets/screenshots/side-by-side.png)
+
 **Nothing gets lost**
 - Tabs come back after a restart or crash, saved or not
 - A searchable history of every query, which can be paused and cleared
@@ -138,6 +140,8 @@ calls a function that GSql does not know, because stopping could undo changes. A
 more than 15 digits become text in Excel, which would otherwise round them.
 
 ## Comparing schemas
+
+![Two databases compared, with the scripts that make either side match the other](assets/screenshots/compare.png)
 
 **Compare Schemas** (Ctrl+Alt+D, the button in the title bar, or the menu of a database in the explorer) puts two databases
 or schemas side by side and lists what is only on one side or differs: tables with their columns, keys, indexes, foreign
