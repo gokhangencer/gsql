@@ -5,7 +5,23 @@
 A small, fast SQL client in Rust for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS.
 One file, no installation. Windows only for now.
 
+For those who miss Azure Data Studio, which Microsoft retired in February 2026, and find SSMS too heavy for writing a
+query: GSql reads a million rows with less than 200 MB, edits results in place, and compares schemas even between
+different engines.
+
 **[Download gsql.exe](https://github.com/gokhangencer/gsql/releases/latest/download/gsql.exe)** (64-bit Windows 10 version 1903 or later) · [All releases](https://github.com/gokhangencer/gsql/releases)
+
+Or with [Scoop](https://scoop.sh), which also keeps it up to date:
+
+    scoop bucket add gsql https://github.com/gokhangencer/gsql
+    scoop install gsql
+
+The program is not signed yet, so Windows may warn at the first start: choose "More info" and "Run anyway".
+
+![A million rows read from SQL Server in 18 seconds, with the memory that GSql uses](assets/screenshots/million-rows.gif)
+
+*1,000,000 rows of eight columns from SQL Server 2019 on the same computer, in real time. The first rows show at once, and
+the pages can be turned while the rest arrive; GSql used 198 MB at most. [Video](assets/screenshots/million-rows.mp4)*
 
 ![GSql with a query, its result and connections in different colors](assets/screenshots/gsql.png)
 
@@ -56,7 +72,7 @@ One file, no installation. Windows only for now.
 
 Not included: execution plans, SQL Server Agent, backup and other administration, and Git push and pull.
 
-The automated Oracle tests in `tests/oracle.rs` have not been run yet; saving edited results on Oracle is untested.
+Oracle support is in beta: its automated tests have not been run yet.
 
 ## Build and test
 
@@ -220,6 +236,7 @@ passwords go to Windows Credential Manager.
 - `src/store.rs`: SQLite file with history, tabs, bookmarks and connections
 - `src/ui`: window, query tab, result grid, shortcuts
 - `vendor`: patched dependencies, see `vendor/README.md`
+- `bucket`: the Scoop manifest
 
 ## License
 
