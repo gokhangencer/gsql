@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Conn, differences, open, synchronize};
-use gsql::db::{Auth, ConnectOptions, Engine, catalog::Catalog};
+use sqlnook::db::{Auth, ConnectOptions, Engine, catalog::Catalog};
 
 fn options(engine: Engine, database: &str) -> ConnectOptions {
     let login = |server: &str, user: &str, password: &str| {
@@ -11,8 +11,8 @@ fn options(engine: Engine, database: &str) -> ConnectOptions {
         (var(server), Auth::Sql { user: user.into(), password: var(password) })
     };
     let (server, auth) = match engine {
-        Engine::Postgres => login("GSQL_TEST_PG", "postgres", "GSQL_TEST_PG_PASSWORD"),
-        Engine::MySql => login("GSQL_TEST_MYSQL", "root", "GSQL_TEST_MYSQL_PASSWORD"),
+        Engine::Postgres => login("SQLNOOK_TEST_PG", "postgres", "SQLNOOK_TEST_PG_PASSWORD"),
+        Engine::MySql => login("SQLNOOK_TEST_MYSQL", "root", "SQLNOOK_TEST_MYSQL_PASSWORD"),
         _ => (r"(localdb)\MSSQLLocalDB".into(), Auth::Windows),
     };
     ConnectOptions { engine, server, database: database.into(), auth, encrypt: true, trust_cert: true }
@@ -23,9 +23,9 @@ fn run(c: &mut Conn, sql: &str) {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG and GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_PG and SQLNOOK_TEST_MYSQL"]
 fn the_same_tables_in_three_engines() {
-    let db = format!("gsql_cross_{}", std::process::id());
+    let db = format!("sqlnook_cross_{}", std::process::id());
     let engines = [
         (
             Engine::SqlServer,

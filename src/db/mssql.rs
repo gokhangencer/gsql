@@ -346,7 +346,7 @@ enum LoginError {
 async fn login(options: &ConnectOptions, target: &Target) -> Result<SqlClient, LoginError> {
     let failed = |e: std::io::Error| LoginError::Failed(format!("Cannot reach {}: {e}", options.server));
     let mut config = Config::new();
-    config.application_name("GSql");
+    config.application_name("SqlNook");
     if !options.database.is_empty() {
         config.database(&options.database);
     }

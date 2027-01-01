@@ -28,7 +28,7 @@ pub(crate) fn decode(bytes: &[u8]) -> String {
 /// The file is replaced in one step so a failed write cannot destroy the old version.
 pub fn write_script(path: &Path, text: &str) -> io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".gsql-tmp");
+    name.push(".sqlnook-tmp");
     let temp = path.with_file_name(name);
     fs::write(&temp, [UTF8_BOM, text.as_bytes()].concat())?;
     fs::rename(&temp, path).inspect_err(|_| {
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn write_replaces_the_file() {
-        let path = std::env::temp_dir().join(format!("gsql-test-{}.sql", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sqlnook-test-{}.sql", std::process::id()));
         write_script(&path, "one").unwrap();
         write_script(&path, "iki ş").unwrap();
         assert_eq!(read_script(&path).unwrap(), "iki ş");

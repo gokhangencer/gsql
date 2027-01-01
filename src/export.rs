@@ -48,7 +48,7 @@ const EXCEL_CELL: usize = 32_767;
 /// The file is replaced in one step, so a failed export leaves no half of one.
 pub fn write(path: &Path, format: Format, table: &Table) -> Result<(), String> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".gsql-tmp");
+    name.push(".sqlnook-tmp");
     let temp = path.with_file_name(name);
     let written = match format {
         Format::Csv => csv(&temp, table).map_err(|e| e.to_string()),
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn csv_quotes_only_what_needs_it() {
-        let path = std::env::temp_dir().join(format!("gsql-test-{}.csv", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sqlnook-test-{}.csv", std::process::id()));
         let table = table(&[[Some("1"), Some("a\"b\nş")], [None, Some("")], [Some("3"), Some(" x")]]);
         write(&path, Format::Csv, &table).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -178,7 +178,7 @@ mod tests {
             }
             set.append(chunk, usize::MAX);
         }
-        let path = std::env::temp_dir().join(format!("gsql-test-long-{}.csv", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sqlnook-test-long-{}.csv", std::process::id()));
         write(&path, Format::Csv, &Table { set, changed: HashMap::new(), rows: (0..1000).collect() }).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         fs::remove_file(&path).unwrap();
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(exact_number("-12.50"), Some(-12.5));
         assert_eq!(exact_number("0.000000000000000001"), Some(1e-18));
         assert_eq!(exact_number("1234567890123456"), None);
-        let path = std::env::temp_dir().join(format!("gsql-test-{}.xlsx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sqlnook-test-{}.xlsx", std::process::id()));
         write(&path, Format::Excel, &table(&[[Some("1"), Some("=1+1")]])).unwrap();
         assert!(fs::read(&path).unwrap().starts_with(b"PK"));
         let long = "x".repeat(EXCEL_CELL + 1);

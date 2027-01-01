@@ -1,6 +1,6 @@
 //! Runs against a real Oracle database. The user must be allowed to create tables and procedures;
-//! everything made is named `GSQL_TEST_*` and dropped again:
-//! `GSQL_TEST_ORACLE=host:port/service GSQL_TEST_ORACLE_USER=... GSQL_TEST_ORACLE_PASSWORD=... cargo test --test oracle -- --ignored`
+//! everything made is named `SQLNOOK_TEST_*` and dropped again:
+//! `SQLNOOK_TEST_ORACLE=host:port/service SQLNOOK_TEST_ORACLE_USER=... SQLNOOK_TEST_ORACLE_PASSWORD=... cargo test --test oracle -- --ignored`
 
 mod common;
 
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{Conn, open, row};
 use futures::executor::block_on;
-use gsql::db::structure::{Content, IndexKind};
-use gsql::db::{
+use sqlnook::db::structure::{Content, IndexKind};
+use sqlnook::db::{
     Auth, ConnectOptions, Engine, Event, Outcome,
     catalog::{Catalog, ObjectKind},
 };
@@ -18,9 +18,9 @@ fn options() -> ConnectOptions {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     ConnectOptions {
         engine: Engine::Oracle,
-        server: var("GSQL_TEST_ORACLE"),
+        server: var("SQLNOOK_TEST_ORACLE"),
         database: String::new(),
-        auth: Auth::Sql { user: var("GSQL_TEST_ORACLE_USER"), password: var("GSQL_TEST_ORACLE_PASSWORD") },
+        auth: Auth::Sql { user: var("SQLNOOK_TEST_ORACLE_USER"), password: var("SQLNOOK_TEST_ORACLE_PASSWORD") },
         encrypt: false,
         trust_cert: false,
     }
@@ -39,7 +39,7 @@ fn none() -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_ORACLE"]
+#[ignore = "needs SQLNOOK_TEST_ORACLE"]
 fn formats_values() {
     let out = connect().0.run(
         "select 1, -1.50, 12345678901234567890123456789012345678, null, 'çğıİ', hextoraw('00FF'), date '2024-02-29',
@@ -54,7 +54,7 @@ fn formats_values() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_ORACLE"]
+#[ignore = "needs SQLNOOK_TEST_ORACLE"]
 fn reports_errors_output_and_implicit_transactions() {
     let (mut c, _) = connect();
     let out = c.run("select 1 from dual;\nselect\nnope\nfrom dual;\nselect 2 from dual");
@@ -65,7 +65,7 @@ fn reports_errors_output_and_implicit_transactions() {
     assert_eq!((out.errors.clone(), out.sets.len()), (none(), 1));
     assert!(out.info.contains(&"one\ntwo".to_string()), "{:?}", out.info);
 
-    let table = format!("GSQL_TEST_T{}", std::process::id());
+    let table = format!("SQLNOOK_TEST_T{}", std::process::id());
     assert_eq!(c.run(&format!("create table {table} (a int)")).errors, none());
     let insert = c.run(&format!("insert into {table} values (1)"));
     let rollback = c.run("rollback");
@@ -75,7 +75,7 @@ fn reports_errors_output_and_implicit_transactions() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_ORACLE"]
+#[ignore = "needs SQLNOOK_TEST_ORACLE"]
 fn cancels_and_keeps_the_connection() {
     let (mut c, _) = connect();
     c.session.run("select count(*) from all_objects a, all_objects b, all_objects c".into(), 1);
@@ -89,7 +89,7 @@ fn cancels_and_keeps_the_connection() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_ORACLE"]
+#[ignore = "needs SQLNOOK_TEST_ORACLE"]
 fn streams_many_rows() {
     let started = Instant::now();
     let out = connect().0.run("select level, 'row ' || level from dual connect by level <= 100000");
@@ -99,10 +99,10 @@ fn streams_many_rows() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_ORACLE"]
+#[ignore = "needs SQLNOOK_TEST_ORACLE"]
 fn reads_metadata() {
     let (mut c, schema) = connect();
-    let (table, package) = (format!("GSQL_TEST_M{}", std::process::id()), format!("GSQL_TEST_P{}", std::process::id()));
+    let (table, package) = (format!("SQLNOOK_TEST_M{}", std::process::id()), format!("SQLNOOK_TEST_P{}", std::process::id()));
     let made = c.run(&format!(
         "create table {table} (id number(9) primary key, name varchar2(20 char) not null, price number(9,2));
          create package {package} as procedure p; end;\n/

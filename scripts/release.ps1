@@ -1,4 +1,4 @@
-# Builds gsql.exe on this computer and publishes it as a GitHub release for the version in Cargo.toml.
+# Builds sqlnook.exe on this computer and publishes it as a GitHub release for the version in Cargo.toml.
 #   scripts\release.ps1             build and check only
 #   scripts\release.ps1 -Publish    also create the release; needs a signed-in GitHub CLI
 param([switch]$Publish)
@@ -17,26 +17,31 @@ if ($Publish) {
 # Compilers write source paths into the program, and with them the name of the user.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$HOME\.cargo" }
 $target = "$PWD\target\dist"
-$env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$PWD=gsql"
+$env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$PWD=sqlnook"
 $env:_CL_ = "/d1trimfile:$cargoHome\ /d1trimfile:$PWD\"
 $ErrorActionPreference = 'Continue'
 & "$cargoHome\bin\cargo.exe" build --release --locked --target-dir $target
 if ($LASTEXITCODE) { exit 1 }
 $ErrorActionPreference = 'Stop'
 
-$exe = "$target\release\gsql.exe"
+$exe = "$target\release\sqlnook.exe"
 $bytes = [IO.File]::ReadAllBytes($exe)
 $user = Split-Path $HOME -Leaf
+# As a path segment: a short name such as "GG" alone also matches machine code.
 foreach ($encoding in [Text.Encoding]::GetEncoding(28591), [Text.Encoding]::Unicode) {
     foreach ($skip in 0, 1) {
-        $at = $encoding.GetString($bytes, $skip, $bytes.Length - $skip).IndexOf($user, [StringComparison]::OrdinalIgnoreCase)
-        if ($at -ge 0) { throw "The program contains the user name '$user'." }
+        $text = $encoding.GetString($bytes, $skip, $bytes.Length - $skip)
+        foreach ($segment in "\$user\", "/$user/") {
+            if ($text.IndexOf($segment, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "The program contains the user name '$user'."
+            }
+        }
     }
 }
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
 # Cargo never deletes old test builds. Those of this program grow by gigabytes a day. The libraries stay until there are
 # several copies of them; the next test build then takes some minutes longer.
-$old = @('target\debug\build\gsql', 'target\debug\incremental')
+$old = @('target\debug\build\sqlnook', 'target\debug\incremental')
 $libraries = 'target\debug\build'
 if ((Test-Path $libraries) -and (Get-ChildItem $libraries -Recurse -File | Measure-Object Length -Sum).Sum -gt 8GB) {
     $old += $libraries
@@ -50,13 +55,13 @@ foreach ($folder in $old) {
 if ($Publish) {
     $notes = "$target\notes.md"
     @(
-        'Download `gsql.exe` and run it; there is nothing to install. It needs 64-bit Windows 10 version 1903 or later.'
+        'Download `sqlnook.exe` and run it; there is nothing to install. It needs 64-bit Windows 10 version 1903 or later.'
         ''
         'The program is not signed, so Windows may warn at the first start: choose "More info" and "Run anyway".'
         'Oracle connections also need the Oracle Instant Client.'
         ''
         "SHA-256: ``$hash``"
     ) | Set-Content $notes -Encoding ascii
-    gh release create $tag $exe --title "GSql $version" --notes-file $notes --target (git rev-parse HEAD)
+    gh release create $tag $exe THIRD_PARTY_LICENSES.txt --title "SqlNook $version" --notes-file $notes --target (git rev-parse HEAD)
     if ($LASTEXITCODE) { exit 1 }
 }

@@ -2606,38 +2606,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gsql"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "bytes",
- "embed-resource",
- "encoding_rs",
- "fallible-iterator 0.2.0",
- "futures",
- "gpui",
- "gpui-base",
- "gpui-component",
- "gpui-kit-assets",
- "gpui_platform",
- "keyring",
- "lsp-types",
- "mysql_async",
- "native-tls",
- "oracle",
- "postgres-protocol",
- "rusqlite",
- "rust_xlsxwriter",
- "serde_json",
- "similar",
- "tiberius",
- "tokio",
- "tokio-native-tls",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6369,6 +6337,38 @@ checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+]
+
+[[package]]
+name = "sqlnook"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "embed-resource",
+ "encoding_rs",
+ "fallible-iterator 0.2.0",
+ "futures",
+ "gpui",
+ "gpui-base",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui_platform",
+ "keyring",
+ "lsp-types",
+ "mysql_async",
+ "native-tls",
+ "oracle",
+ "postgres-protocol",
+ "rusqlite",
+ "rust_xlsxwriter",
+ "serde_json",
+ "similar",
+ "tiberius",
+ "tokio",
+ "tokio-native-tls",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

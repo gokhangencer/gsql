@@ -1,5 +1,5 @@
 //! Runs against a real MySQL 8 or MariaDB, signing in as root:
-//! `GSQL_TEST_MYSQL=host:port GSQL_TEST_MYSQL_PASSWORD=... cargo test --test mysql -- --ignored`
+//! `SQLNOOK_TEST_MYSQL=host:port SQLNOOK_TEST_MYSQL_PASSWORD=... cargo test --test mysql -- --ignored`
 
 mod common;
 
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{Conn, open, row};
 use futures::executor::block_on;
-use gsql::db::{
+use sqlnook::db::{
     Auth, ConnectOptions, Engine, Event, Outcome,
     catalog::{Catalog, ObjectKind},
 };
@@ -16,9 +16,9 @@ fn options() -> ConnectOptions {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     ConnectOptions {
         engine: Engine::MySql,
-        server: var("GSQL_TEST_MYSQL"),
+        server: var("SQLNOOK_TEST_MYSQL"),
         database: String::new(),
-        auth: Auth::Sql { user: "root".into(), password: var("GSQL_TEST_MYSQL_PASSWORD") },
+        auth: Auth::Sql { user: "root".into(), password: var("SQLNOOK_TEST_MYSQL_PASSWORD") },
         encrypt: true,
         trust_cert: false,
     }
@@ -34,7 +34,7 @@ fn connect() -> Conn {
 /// Creates a database that is dropped again, even when the test fails.
 fn with_database(name: &str, test: impl FnOnce(&mut Conn, &str)) {
     let mut c = connect();
-    let db = format!("gsql_test_{name}`{}", std::process::id());
+    let db = format!("sqlnook_test_{name}`{}", std::process::id());
     let quoted = Engine::MySql.quote(&db);
     assert_eq!(c.run(&format!("create database {quoted}")).errors, Vec::<String>::new());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -46,7 +46,7 @@ fn with_database(name: &str, test: impl FnOnce(&mut Conn, &str)) {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn connects_with_and_without_encryption() {
     let cipher = |c: &mut Conn| c.run("show status like 'Ssl_cipher'").sets[0].cell(0, 1).unwrap().to_string();
     assert_ne!(cipher(&mut connect()), "");
@@ -61,7 +61,7 @@ fn connects_with_and_without_encryption() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn formats_values() {
     let out = connect().run(
         "select 1, -5, cast(1.5 as decimal(9,2)), 0.5e0, null, '', 'çğıİ', x'00ff', b'101', date '2024-02-29',
@@ -80,7 +80,7 @@ fn formats_values() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn runs_scripts_with_routines() {
     with_database("script", |c, db| {
         let out = c.run(
@@ -104,7 +104,7 @@ fn runs_scripts_with_routines() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn reports_transactions() {
     let mut c = connect();
     assert_eq!(c.run("start transaction; select 1").transactions, [true]);
@@ -113,7 +113,7 @@ fn reports_transactions() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn cancels_waiting_and_streaming_statements() {
     let mut c = connect();
     let endless = "with recursive n as (select 1 i union all select i + 1 from n where i < 1000)
@@ -131,7 +131,7 @@ fn cancels_waiting_and_streaming_statements() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn streams_large_results() {
     let started = Instant::now();
     let out = connect().run(
@@ -143,7 +143,7 @@ fn streams_large_results() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn reads_metadata() {
     with_database("meta", |c, db| {
         let out = c.run(
@@ -178,7 +178,7 @@ fn reads_metadata() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn saves_edited_rows() {
     with_database("edit", |c, db| {
         let out = c.run(
@@ -205,9 +205,9 @@ fn saves_edited_rows() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn scripts_recreate_a_database_and_designs_change_tables() {
-    use gsql::db::{ddl::ScriptOptions, design::{self, ColumnDesign}};
+    use sqlnook::db::{ddl::ScriptOptions, design::{self, ColumnDesign}};
     with_database("ddl_a", |a, from| {
         with_database("ddl_b", |b, to| {
             let out = a.run(
@@ -300,7 +300,7 @@ fn scripts_recreate_a_database_and_designs_change_tables() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_MYSQL"]
+#[ignore = "needs SQLNOOK_TEST_MYSQL"]
 fn changes_the_isolation_level() {
     connect().check_isolation();
 }

@@ -1,5 +1,5 @@
 //! Runs against a real SQL Server. Only temp objects are created.
-//! Override the server with GSQL_TEST_SERVER; Windows Authentication is used.
+//! Override the server with SQLNOOK_TEST_SERVER; Windows Authentication is used.
 
 mod common;
 
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{Conn, open, row};
 use futures::{StreamExt, executor::block_on};
-use gsql::db::{Auth, ConnectOptions, Engine, Event, Outcome, Session, catalog::DbColumn};
+use sqlnook::db::{Auth, ConnectOptions, Engine, Event, Outcome, Session, catalog::DbColumn};
 
 fn options(server: &str) -> ConnectOptions {
     ConnectOptions {
@@ -21,7 +21,7 @@ fn options(server: &str) -> ConnectOptions {
 }
 
 fn connect() -> Conn {
-    connect_to(&std::env::var("GSQL_TEST_SERVER").unwrap_or(r"(localdb)\MSSQLLocalDB".into()))
+    connect_to(&std::env::var("SQLNOOK_TEST_SERVER").unwrap_or(r"(localdb)\MSSQLLocalDB".into()))
 }
 
 fn connect_to(server: &str) -> Conn {
@@ -186,10 +186,10 @@ fn connects_over_shared_memory() {
 
 #[test]
 fn reads_metadata() {
-    use gsql::db::catalog::{Catalog, ObjectKind};
+    use sqlnook::db::catalog::{Catalog, ObjectKind};
     let mut c = connect();
     // A database of its own, since these objects cannot be temporary.
-    let db = format!("gsql_test_]{}", std::process::id());
+    let db = format!("sqlnook_test_]{}", std::process::id());
     let quoted = Engine::SqlServer.quote(&db);
     let out = c.run(&format!(
         "CREATE DATABASE {quoted};\nGO\nUSE {quoted};\nGO\nCREATE SCHEMA app;\nGO\n\
@@ -251,7 +251,7 @@ fn saves_edited_rows() {
         values.join(", ")
     );
     assert_eq!(c.run(&sql).errors, Vec::<String>::new());
-    let column = |name: &str, ty: &str, key| DbColumn { name: name.into(), ty: ty.into(), nullable: !key, primary_key: key, automatic: false };
+    let column = |name: &str, ty: &str, key: bool| DbColumn { name: name.into(), ty: ty.into(), nullable: !key, primary_key: key, automatic: false };
     let mut columns = vec![column("id", "int", true)];
     columns.extend(types.iter().map(|(name, ty, _)| column(name, ty, false)));
     // Settings of the session that change how dates are read, counts are sent and transactions start.
@@ -267,7 +267,7 @@ fn saves_edited_rows() {
     c.check_numbering("#n", &[id, column("name", "varchar(255)", false)]);
     c.run("SET IMPLICIT_TRANSACTIONS ON");
     // Reading a table opens a transaction with this setting, which saving has to finish.
-    let change = gsql::db::Change {
+    let change = sqlnook::db::Change {
         statement: "UPDATE #edit SET tiny = 7 WHERE id = 2".into(),
         reload: Some("SELECT tiny FROM #edit WHERE id = 2".into()),
     };
@@ -278,7 +278,7 @@ fn saves_edited_rows() {
 /// Runs `test` with sessions in two new databases that are dropped again.
 fn with_two_databases(name: &str, test: impl FnOnce([(&mut Conn, &str); 2]) + std::panic::UnwindSafe) {
     let mut c = connect();
-    let names = ["a", "b"].map(|n| format!("gsql_{name}_{n}_{}", std::process::id()));
+    let names = ["a", "b"].map(|n| format!("sqlnook_{name}_{n}_{}", std::process::id()));
     for db in &names {
         assert_eq!(c.run(&format!("CREATE DATABASE {db};")).errors, Vec::<String>::new());
     }
@@ -299,7 +299,7 @@ fn with_two_databases(name: &str, test: impl FnOnce([(&mut Conn, &str); 2]) + st
 
 #[test]
 fn scripts_recreate_a_database() {
-    use gsql::db::{catalog::Catalog, ddl::ScriptOptions};
+    use sqlnook::db::{catalog::Catalog, ddl::ScriptOptions};
     with_two_databases("ddl", |[(a, from), (b, to)]| {
         let out = a.run(
             "CREATE SCHEMA app;\nGO\nCREATE TYPE app.Code FROM varchar(10) NOT NULL;\nGO
@@ -382,7 +382,7 @@ fn scripts_recreate_a_database() {
 
 #[test]
 fn designs_change_tables() {
-    use gsql::db::{catalog::Catalog, design::{self, ColumnDesign}};
+    use sqlnook::db::{catalog::Catalog, design::{self, ColumnDesign}};
     with_two_databases("design", |[(a, db), _]| {
         let catalog = Catalog::new(options(r"(localdb)\MSSQLLocalDB"));
         let read = |name: &str| {

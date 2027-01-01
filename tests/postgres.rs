@@ -1,5 +1,5 @@
 //! Runs against a real PostgreSQL 11 or later:
-//! `GSQL_TEST_PG=host:port GSQL_TEST_PG_PASSWORD=... cargo test --test postgres -- --ignored`
+//! `SQLNOOK_TEST_PG=host:port SQLNOOK_TEST_PG_PASSWORD=... cargo test --test postgres -- --ignored`
 
 mod common;
 
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{Conn, open, row};
 use futures::executor::block_on;
-use gsql::db::{
+use sqlnook::db::{
     Auth, ConnectOptions, Engine, Event, Outcome,
     catalog::{Catalog, ObjectKind},
 };
@@ -16,9 +16,9 @@ fn options() -> ConnectOptions {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     ConnectOptions {
         engine: Engine::Postgres,
-        server: var("GSQL_TEST_PG"),
+        server: var("SQLNOOK_TEST_PG"),
         database: String::new(),
-        auth: Auth::Sql { user: "postgres".into(), password: var("GSQL_TEST_PG_PASSWORD") },
+        auth: Auth::Sql { user: "postgres".into(), password: var("SQLNOOK_TEST_PG_PASSWORD") },
         encrypt: true,
         trust_cert: false,
     }
@@ -32,7 +32,7 @@ fn connect() -> Conn {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn connects_with_and_without_encryption() {
     let sql = "select ssl::text from pg_stat_ssl where pid = pg_backend_pid()";
     assert_eq!(connect().run(sql).sets[0].cell(0, 0), Some("true"));
@@ -48,7 +48,7 @@ fn connects_with_and_without_encryption() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn shows_values_as_the_server_writes_them() {
     let out = connect().run(
         r#"select 1::int2, -5::int8, 1.50::numeric(9,2), 0.1::float8, true, false, null, '', 'çğıİ', '\x00ff'::bytea,
@@ -68,7 +68,7 @@ fn shows_values_as_the_server_writes_them() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn runs_scripts_statement_by_statement() {
     let mut c = connect();
     let out = c.run(
@@ -89,7 +89,7 @@ fn runs_scripts_statement_by_statement() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn reports_transactions() {
     let mut c = connect();
     assert_eq!(c.run("begin; select 1").transactions, [true]);
@@ -98,7 +98,7 @@ fn reports_transactions() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn cancels_waiting_and_streaming_statements() {
     let mut c = connect();
     for sql in ["select pg_sleep(30); select 1", "select repeat('x', 100) from generate_series(1, 100000000)"] {
@@ -114,7 +114,7 @@ fn cancels_waiting_and_streaming_statements() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn notices_a_lost_connection() {
     let mut c = connect();
     let mut other = connect();
@@ -126,7 +126,7 @@ fn notices_a_lost_connection() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn streams_large_results() {
     let started = Instant::now();
     let out = connect().run("select i, 'row ' || i, now() from generate_series(1, 1000000) i");
@@ -135,10 +135,10 @@ fn streams_large_results() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn reads_metadata_across_databases() {
     let mut c = connect();
-    let db = format!("gsql_test_\"{}", std::process::id());
+    let db = format!("sqlnook_test_\"{}", std::process::id());
     let quoted = Engine::Postgres.quote(&db);
     assert_eq!(c.run(&format!("create database {quoted}")).errors, Vec::<String>::new());
     let result = std::panic::catch_unwind(|| {
@@ -188,10 +188,10 @@ fn reads_metadata_across_databases() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn saves_edited_rows() {
     let mut c = connect();
-    let name = format!("gsql_edit_{}", std::process::id());
+    let name = format!("sqlnook_edit_{}", std::process::id());
     let sql = format!(
         "create table {name} (id int primary key, n numeric, f float8, b bool, t text, v varchar(9), by bytea, d date,
              ts timestamp, tz timestamptz, iv interval, u uuid, j jsonb, a int[], r int4range, ip inet);
@@ -226,11 +226,11 @@ fn saves_edited_rows() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn scripts_recreate_a_database_and_designs_change_tables() {
-    use gsql::db::{ddl::ScriptOptions, design::{self, ColumnDesign}};
+    use sqlnook::db::{ddl::ScriptOptions, design::{self, ColumnDesign}};
     let mut c = connect();
-    let names = ["a", "b"].map(|n| format!("gsql_ddl_{n}_{}", std::process::id()));
+    let names = ["a", "b"].map(|n| format!("sqlnook_ddl_{n}_{}", std::process::id()));
     for db in &names {
         assert_eq!(c.run(&format!("create database {db}")).errors, Vec::<String>::new());
     }
@@ -358,7 +358,7 @@ fn scripts_recreate_a_database_and_designs_change_tables() {
 }
 
 #[test]
-#[ignore = "needs GSQL_TEST_PG"]
+#[ignore = "needs SQLNOOK_TEST_PG"]
 fn changes_the_isolation_level() {
     connect().check_isolation();
 }

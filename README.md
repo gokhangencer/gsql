@@ -1,29 +1,32 @@
-# GSql
+# SqlNook
 
 <img src="assets/app/icon.png" width="96" align="right" alt="">
 
 A small, fast SQL client in Rust for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS.
 One file, no installation. Windows only for now.
 
+SqlNook was called GSql before version 0.2. Connections, history, tabs and passwords of GSql move over at the first
+start.
+
 For those who miss Azure Data Studio, which Microsoft retired in February 2026, and find SSMS too heavy for writing a
-query: GSql reads a million rows with less than 200 MB, edits results in place, and compares schemas even between
+query: SqlNook reads a million rows with less than 200 MB, edits results in place, and compares schemas even between
 different engines.
 
-**[Download gsql.exe](https://github.com/gokhangencer/gsql/releases/latest/download/gsql.exe)** (64-bit Windows 10 version 1903 or later) · [All releases](https://github.com/gokhangencer/gsql/releases)
+**[Download sqlnook.exe](https://github.com/gokhangencer/sqlnook/releases/latest/download/sqlnook.exe)** (64-bit Windows 10 version 1903 or later) · [All releases](https://github.com/gokhangencer/sqlnook/releases)
 
 Or with [Scoop](https://scoop.sh), which also keeps it up to date:
 
-    scoop bucket add gsql https://github.com/gokhangencer/gsql
-    scoop install gsql
+    scoop bucket add sqlnook https://github.com/gokhangencer/sqlnook
+    scoop install sqlnook
 
 The program is not signed yet, so Windows may warn at the first start: choose "More info" and "Run anyway".
 
-![A million rows read from SQL Server in 18 seconds, with the memory that GSql uses](assets/screenshots/million-rows.gif)
+![A million rows read from SQL Server in 18 seconds, with the memory that SqlNook uses](assets/screenshots/million-rows.gif)
 
 *1,000,000 rows of eight columns from SQL Server 2019 on the same computer, in real time. The first rows show at once, and
-the pages can be turned while the rest arrive; GSql used 198 MB at most. [Video](assets/screenshots/million-rows.mp4)*
+the pages can be turned while the rest arrive; SqlNook used 198 MB at most. [Video](assets/screenshots/million-rows.mp4)*
 
-![GSql with a query, its result and connections in different colors](assets/screenshots/gsql.png)
+![SqlNook with a query, its result and connections in different colors](assets/screenshots/sqlnook.png)
 
 ## Features
 
@@ -77,23 +80,23 @@ Oracle support is in beta: its automated tests have not been run yet.
 ## Build and test
 
     cargo run --release
-    cargo test                                # needs (localdb)\MSSQLLocalDB, creates and drops databases named gsql_*
+    cargo test                                # needs (localdb)\MSSQLLocalDB, creates and drops databases named sqlnook_*
     cargo test --test mssql -- --ignored      # shared memory test, needs localhost\SQLEXPRESS
 
-The PostgreSQL and MySQL tests need a server and create databases named `gsql_test_*`, which they drop again:
+The PostgreSQL and MySQL tests need a server and create databases named `sqlnook_test_*`, which they drop again:
 
-    GSQL_TEST_PG=127.0.0.1:5432 GSQL_TEST_PG_PASSWORD=... cargo test --test postgres -- --ignored
-    GSQL_TEST_MYSQL=127.0.0.1:3306 GSQL_TEST_MYSQL_PASSWORD=... cargo test --test mysql -- --ignored
+    SQLNOOK_TEST_PG=127.0.0.1:5432 SQLNOOK_TEST_PG_PASSWORD=... cargo test --test postgres -- --ignored
+    SQLNOOK_TEST_MYSQL=127.0.0.1:3306 SQLNOOK_TEST_MYSQL_PASSWORD=... cargo test --test mysql -- --ignored
     cargo test --test compare -- --ignored    # needs all of these variables
 
-The Oracle tests create objects named `GSQL_TEST_*` in the user's own schema and drop them again:
+The Oracle tests create objects named `SQLNOOK_TEST_*` in the user's own schema and drop them again:
 
-    GSQL_TEST_ORACLE=host:1521/service GSQL_TEST_ORACLE_USER=... GSQL_TEST_ORACLE_PASSWORD=... cargo test --test oracle -- --ignored
+    SQLNOOK_TEST_ORACLE=host:1521/service SQLNOOK_TEST_ORACLE_USER=... SQLNOOK_TEST_ORACLE_PASSWORD=... cargo test --test oracle -- --ignored
 
 `scripts\release.ps1` builds the program without paths of this computer in it, and with `-Publish` puts it on the
 releases page under the version in `Cargo.toml`.
 
-`gsql.exe` is all that another computer needs (64-bit Windows 10 version 1903 or later). Connections,
+`sqlnook.exe` is all that another computer needs (64-bit Windows 10 version 1903 or later). Connections,
 history and passwords are not part of it.
 
 ## Engines
@@ -150,7 +153,7 @@ Results are shown in pages of 500 rows (Alt+PageDown and Alt+PageUp, or the butt
 single query, it is stopped on the server after the first pages, so it holds no locks while you read. Turning to a page
 that was not read runs the query again for more rows; without an ORDER BY the server may return them in another order. All
 rows are read at once in an open transaction, in scripts with several statements, and, except on SQL Server, when the query
-calls a function that GSql does not know, because stopping could undo changes. An export always has all rows.
+calls a function that SqlNook does not know, because stopping could undo changes. An export always has all rows.
 
 "Export" writes the shown result to CSV (UTF-8, commas) or Excel, including changes that are not saved yet. Numbers of
 more than 15 digits become text in Excel, which would otherwise round them.
@@ -179,7 +182,7 @@ difference to the last commit in place of the query, and the check box puts a fi
 in the box means that the file changed again after that; click it to include the present version. Files that SSMS saved
 as UTF-16, which Git treats as binary, are compared too.
 
-GSql runs the installed `git`, so its settings, identity and hooks apply, and only while the panel is in use. Push, pull,
+SqlNook runs the installed `git`, so its settings, identity and hooks apply, and only while the panel is in use. Push, pull,
 branches, discarding changes and resolving conflicts are left to other tools.
 
 ## Shortcuts
@@ -220,7 +223,7 @@ The keyboard button in the title bar opens `keymap.json`; saving it applies the 
 
 ## Data
 
-`%LOCALAPPDATA%\GSql` (override with `GSQL_DATA_DIR`) holds `gsql.db` with history, open tabs,
+`%LOCALAPPDATA%\SqlNook` (override with `SQLNOOK_DATA_DIR`) holds `sqlnook.db` with history, open tabs,
 bookmarks and connections. Query text is stored as typed, including any literals in it. Results are never stored, and
 passwords go to Windows Credential Manager.
 
@@ -240,4 +243,4 @@ passwords go to Windows Credential Manager.
 
 ## License
 
-MIT, see `LICENSE`. The code in `vendor` and the logos in `assets/engines` have their own terms, described there.
+MIT, see `LICENSE`. `THIRD_PARTY_LICENSES.txt` has the licenses of the libraries in the program. The code in `vendor` and the logos in `assets/engines` have their own terms, described there.

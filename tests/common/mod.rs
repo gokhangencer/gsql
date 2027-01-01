@@ -1,14 +1,14 @@
 //! Drives a session the way a query tab does.
 #![allow(dead_code)]
 
-use gsql::db::{
+use sqlnook::db::{
     catalog::Catalog,
     isolation::Isolation,
     compare::{Cell, Comparison, Section, Status, Verdict},
     sync::Side,
 };
 use futures::{StreamExt, channel::mpsc::Receiver, executor::block_on};
-use gsql::{
+use sqlnook::{
     db::{
         Change, ConnectOptions, Engine, Event, MessageKind, Outcome, ResultSet, Session, catalog::DbColumn, rows_affected,
     },

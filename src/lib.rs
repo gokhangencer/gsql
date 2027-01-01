@@ -1,4 +1,4 @@
-//! GSql: a small, fast SQL client. `db` and `store` contain no UI code.
+//! SqlNook: a small, fast SQL client. `db` and `store` contain no UI code.
 pub mod complete;
 pub mod db;
 pub mod edit;

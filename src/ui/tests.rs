@@ -14,7 +14,7 @@ use crate::{
 
 fn open(store: &Arc<Store>, cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
     // Keeps the developer's own keymap out of the tests.
-    unsafe { std::env::set_var("GSQL_DATA_DIR", std::env::temp_dir().join("gsql-no-such-dir")) };
+    unsafe { std::env::set_var("SQLNOOK_DATA_DIR", std::env::temp_dir().join("sqlnook-no-such-dir")) };
     cx.update(|cx| {
         gpui_component::init(cx);
         assert_eq!(keymap::load(cx), None);
@@ -219,7 +219,7 @@ fn suggestions_come_from_the_connected_database(cx: &mut TestAppContext) {
     cx.simulate_input("use msdb");
     run(&w, "f5", &mut cx);
     cx.simulate_keystrokes("ctrl-a");
-    cx.simulate_input("select * from gsql_none g where g.x = 1 ");
+    cx.simulate_input("select * from sqlnook_none g where g.x = 1 ");
     assert_eq!(items(&mut cx), Vec::<String>::new());
     cx.simulate_keystrokes("ctrl-space");
     wait(&mut cx, "menu on request", |cx| items(cx).contains(&"AND".to_string()));
@@ -232,7 +232,7 @@ fn explorer_browses_and_completes_a_database(cx: &mut TestAppContext) {
     let store = Arc::new(Store::in_memory().unwrap());
     let (w, mut cx) = open(&store, cx);
     connect(&w, &mut cx);
-    let db = format!("gsql_ui_{}", std::process::id());
+    let db = format!("sqlnook_ui_{}", std::process::id());
     let explorer = w.read_with(&cx, |w, _| w.explorer.clone());
     let click = |label: &str, double: bool, cx: &mut VisualTestContext| {
         explorer.update(cx, |e, cx| e.click_label(label, double, cx));
@@ -304,7 +304,7 @@ fn cells_are_edited_and_saved(cx: &mut TestAppContext) {
     let (w, mut cx) = open(&store, cx);
     let cx = &mut cx;
     connect(&w, cx);
-    let db = format!("gsql_edit_{}", std::process::id());
+    let db = format!("sqlnook_edit_{}", std::process::id());
     let script = |sql: &str, cx: &mut VisualTestContext| {
         let tab = active(&w, cx);
         tab.update_in(cx, |t, window, cx| {
@@ -475,7 +475,7 @@ fn cells_are_edited_and_saved(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn file_tree_opens_folders_and_files(cx: &mut TestAppContext) {
-    let root = std::env::temp_dir().join(format!("gsql-files-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("sqlnook-files-{}", std::process::id()));
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("b.sql"), "select 'b'").unwrap();
     std::fs::write(root.join("C.PKB"), "").unwrap();
@@ -506,7 +506,7 @@ fn file_tree_opens_folders_and_files(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn opened_and_saved_files_are_listed_as_recent(cx: &mut TestAppContext) {
-    let root = std::env::temp_dir().join(format!("gsql-recent-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("sqlnook-recent-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     for name in ["a.sql", "b.sql", "c.sql"] {
         std::fs::write(root.join(name), name).unwrap();
@@ -636,7 +636,7 @@ fn git_panel_shows_stages_and_commits(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn bookmarks_navigate_follow_edits_and_survive_closing(cx: &mut TestAppContext) {
-    let file = std::env::temp_dir().join(format!("gsql-bookmarks-{}.sql", std::process::id()));
+    let file = std::env::temp_dir().join(format!("sqlnook-bookmarks-{}.sql", std::process::id()));
     std::fs::write(&file, "a\nb\nc\nd\ne").unwrap();
     let store = Arc::new(Store::in_memory().unwrap());
     let (w, mut vcx) = open(&store, cx);
@@ -783,11 +783,11 @@ fn connect_dialog_tests_the_connection(cx: &mut TestAppContext) {
     let text = outcome(cx).unwrap().unwrap();
     assert!(text.starts_with("Connected to SQL Server ") && text.contains("database master"), "{text}");
 
-    form.update_in(cx, |f, window, cx| f.set_database("gsql_no_such_db", window, cx));
+    form.update_in(cx, |f, window, cx| f.set_database("sqlnook_no_such_db", window, cx));
     assert_eq!(outcome(cx), None, "the outcome was for another database");
     form.update_in(cx, |f, _, cx| f.test_connection(cx));
     wait(cx, "the failing test", |cx| outcome(cx).is_some());
-    assert!(outcome(cx).unwrap().unwrap_err().contains("gsql_no_such_db"));
+    assert!(outcome(cx).unwrap().unwrap_err().contains("sqlnook_no_such_db"));
     assert_eq!(store.connections().unwrap().len(), 0, "a test saves nothing");
 }
 
@@ -805,7 +805,7 @@ fn a_failed_connect_keeps_the_dialog_and_an_edit_keeps_the_connection(cx: &mut T
     form.update_in(cx, |f, window, cx| {
         f.set_name("Local", window, cx);
         f.set_server(r"(localdb)\MSSQLLocalDB", window, cx);
-        f.set_database("gsql_no_such_db", window, cx);
+        f.set_database("sqlnook_no_such_db", window, cx);
     });
     cx.simulate_keystrokes("enter");
     assert!(form.read_with(cx, |f, cx| f.is_connecting(cx)), "Enter connects and the button shows it");
@@ -854,7 +854,7 @@ fn a_failed_connect_keeps_the_dialog_and_an_edit_keeps_the_connection(cx: &mut T
 
 #[gpui::test]
 fn the_keyboard_walks_through_the_trees(cx: &mut TestAppContext) {
-    let root = std::env::temp_dir().join(format!("gsql-keys-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("sqlnook-keys-{}", std::process::id()));
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("sub").join("a.sql"), "select 'a'").unwrap();
     let store = Arc::new(Store::in_memory().unwrap());
@@ -984,7 +984,7 @@ fn the_bar_switches_connection_and_database(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), (Some(first), Some("master".into())));
 }
 
-/// Needs `GSQL_TEST_MYSQL` and `GSQL_TEST_MYSQL_PASSWORD`. Oracle takes the same path: a schema is a database there.
+/// Needs `SQLNOOK_TEST_MYSQL` and `SQLNOOK_TEST_MYSQL_PASSWORD`. Oracle takes the same path: a schema is a database there.
 #[gpui::test]
 #[ignore]
 fn schemas_switch_and_complete_across(cx: &mut TestAppContext) {
@@ -994,9 +994,9 @@ fn schemas_switch_and_complete_across(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let options = ConnectOptions {
         engine: Engine::MySql,
-        server: std::env::var("GSQL_TEST_MYSQL").expect("GSQL_TEST_MYSQL"),
+        server: std::env::var("SQLNOOK_TEST_MYSQL").expect("SQLNOOK_TEST_MYSQL"),
         database: String::new(),
-        auth: Auth::Sql { user: "root".into(), password: std::env::var("GSQL_TEST_MYSQL_PASSWORD").unwrap_or_default() },
+        auth: Auth::Sql { user: "root".into(), password: std::env::var("SQLNOOK_TEST_MYSQL_PASSWORD").unwrap_or_default() },
         encrypt: true,
         trust_cert: false,
     };
@@ -1010,7 +1010,7 @@ fn schemas_switch_and_complete_across(cx: &mut TestAppContext) {
             t.editor.update(cx, |e, cx| e.set_value(text, window, cx))
         });
     };
-    let (a, b) = (format!("gsql_test_ui_a{}", std::process::id()), format!("gsql_test_ui_b{}", std::process::id()));
+    let (a, b) = (format!("sqlnook_test_ui_a{}", std::process::id()), format!("sqlnook_test_ui_b{}", std::process::id()));
     replace(
         &format!("CREATE DATABASE {a}; CREATE DATABASE {b}; CREATE TABLE {a}.pet (nick int); CREATE TABLE {b}.owner (surname int);"),
         cx,
@@ -1171,7 +1171,7 @@ fn a_connection_has_a_color_and_tabs_say_where_they_are(cx: &mut TestAppContext)
         engine: Engine::Oracle,
         server: "nowhere.invalid:1521/x".into(),
         database: "APP".into(),
-        user: "gsql_no_such_user".into(),
+        user: "sqlnook_no_such_user".into(),
         ..Default::default()
     };
     // The form looks for missing software on another thread.
@@ -1196,7 +1196,7 @@ fn a_connection_has_a_color_and_tabs_say_where_they_are(cx: &mut TestAppContext)
     let text: Vec<String> = lines.into_iter().map(|(label, value)| format!("{label}: {value}")).collect();
     assert_eq!(
         text,
-        ["Connection: Prod", "Server: nowhere.invalid:1521/x (Oracle)", "Schema: APP", "User: gsql_no_such_user", "State: Not connected"]
+        ["Connection: Prod", "Server: nowhere.invalid:1521/x (Oracle)", "Schema: APP", "User: sqlnook_no_such_user", "State: Not connected"]
     );
 }
 
@@ -1209,7 +1209,7 @@ fn objects_are_scripted_and_designed(cx: &mut TestAppContext) {
     let cx = &mut cx;
     connect(&w, cx);
     let explorer = w.read_with(cx, |w, _| w.explorer.clone());
-    let db = format!("gsql_menu_{}", std::process::id());
+    let db = format!("sqlnook_menu_{}", std::process::id());
     let script = |sql: &str, cx: &mut VisualTestContext| {
         w.update_in(cx, |w, window, cx| drop(w.new_query("", window, cx)));
         wait(cx, "connection", |cx| active(&w, cx).read_with(cx, |t, _| t.link == Link::Online));
@@ -1365,7 +1365,7 @@ fn rows_on_other_pages_are_edited_and_exported(cx: &mut TestAppContext) {
     let (w, mut cx) = open(&store, cx);
     let cx = &mut cx;
     connect(&w, cx);
-    let db = format!("gsql_test_pages{}", std::process::id());
+    let db = format!("sqlnook_test_pages{}", std::process::id());
     let tab = active(&w, cx);
     let script = |sql: &str, cx: &mut VisualTestContext| {
         replace_text(&tab, sql, cx);
@@ -1426,7 +1426,7 @@ fn other_engines_stop_after_the_first_pages(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let tab = active(&w, cx);
     let series = "with recursive n (i) as (select 1 union all select i + 1 from n where i < 900)";
-    for (engine, variable, user) in [(Engine::Postgres, "GSQL_TEST_PG", "postgres"), (Engine::MySql, "GSQL_TEST_MYSQL", "root")] {
+    for (engine, variable, user) in [(Engine::Postgres, "SQLNOOK_TEST_PG", "postgres"), (Engine::MySql, "SQLNOOK_TEST_MYSQL", "root")] {
         let password = std::env::var(format!("{variable}_PASSWORD")).unwrap_or_default();
         let options = ConnectOptions {
             engine,
@@ -1505,7 +1505,7 @@ fn tabs_that_do_not_fit_are_in_a_menu(cx: &mut TestAppContext) {
 #[gpui::test]
 fn two_databases_are_compared(cx: &mut TestAppContext) {
     let store = Arc::new(Store::in_memory().unwrap());
-    let names = ["l", "r"].map(|side| format!("gsql_test_compare_{side}{}", std::process::id()));
+    let names = ["l", "r"].map(|side| format!("sqlnook_test_compare_{side}{}", std::process::id()));
     let saved = |database: &str, name: &str| SavedConnection {
         engine: Engine::SqlServer,
         server: r"(localdb)\MSSQLLocalDB".into(),

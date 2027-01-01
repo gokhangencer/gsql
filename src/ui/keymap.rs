@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 use gpui::{App, KeyBinding, KeyBindingContextPredicate, actions};
 
 actions!(
-    gsql,
+    sqlnook,
     [
         RunQuery, CancelQuery, NewQuery, CloseTab, ReopenTab, NextTab, PrevTab, OpenFile, SaveFile, SaveFileAs,
         ToggleResults, ToggleSidebar, ShowHistory, Connect, CommentLines, UncommentLines, UpperCase, LowerCase,
@@ -20,13 +20,13 @@ actions!(
     ]
 );
 
-pub const CONTEXT: &str = "GSql";
+pub const CONTEXT: &str = "SqlNook";
 const RESULTS: &str = "Results";
 /// A cell that is being edited.
 const CELL: &str = "Results > Input";
 /// As deep as the table, whose own keys would win otherwise.
 const GRID: &str = "Results > DataTable";
-const EDITOR: &str = "GSql > Input";
+const EDITOR: &str = "SqlNook > Input";
 /// The first part is as deep as the text field, whose own keys would win otherwise.
 const GIT: &str = "GitPanel > Input || GitPanel";
 
@@ -122,7 +122,7 @@ pub fn load(cx: &mut App) -> Option<String> {
         let keys = user.get(*name).cloned().unwrap_or_else(|| defaults.iter().map(|k| k.to_string()).collect());
         for key in keys {
             let predicate = KeyBindingContextPredicate::parse(context).expect("valid context");
-            let action = cx.build_action(&format!("gsql::{name}"), None).expect("registered action");
+            let action = cx.build_action(&format!("sqlnook::{name}"), None).expect("registered action");
             match KeyBinding::load(&key, action, Some(Rc::new(predicate)), false, None, cx) {
                 Ok(binding) => bindings.push(binding),
                 Err(e) => problem = Some(format!("{name}: {e}")),

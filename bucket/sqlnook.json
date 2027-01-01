@@ -1,0 +1,27 @@
+{
+    "version": "0.2.0",
+    "description": "A small, fast SQL client for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS",
+    "homepage": "https://github.com/gokhangencer/sqlnook",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/gokhangencer/sqlnook/releases/download/v0.2.0/sqlnook.exe",
+            "hash": "4eefbaaa9ccba17218998e167cb773c6c318204f4319d490495a649a4e185dfe"
+        }
+    },
+    "bin": "sqlnook.exe",
+    "shortcuts": [
+        [
+            "sqlnook.exe",
+            "SqlNook"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/gokhangencer/sqlnook/releases/download/v$version/sqlnook.exe"
+            }
+        }
+    }
+}

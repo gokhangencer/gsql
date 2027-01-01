@@ -1,0 +1,9 @@
+Licenses of the libraries in sqlnook.exe, made with `cargo about generate about.hbs -o THIRD_PARTY_LICENSES.txt`.
+{{#each licenses}}
+
+================================================================================
+{{name}} ({{id}})
+Used by: {{#each used_by}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/each}}
+--------------------------------------------------------------------------------
+{{text}}
+{{/each}}

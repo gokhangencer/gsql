@@ -15,7 +15,7 @@ use super::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
     pub message: String,
-    /// The vendor's official download page. GSql only opens it and never installs anything.
+    /// The vendor's official download page. SqlNook only opens it and never installs anything.
     pub url: &'static str,
 }
 

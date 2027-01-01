@@ -22,7 +22,7 @@ impl Engine {
         }
     }
 
-    /// Stable name used in GSql's own files.
+    /// Stable name used in SqlNook's own files.
     pub fn key(self) -> &'static str {
         match self {
             Engine::SqlServer => "mssql",

@@ -78,9 +78,9 @@ const SHOW_RECENT: &str = "show_recent_files";
 const FILE_LIMIT: u64 = 50 << 20;
 
 pub fn data_dir() -> PathBuf {
-    match std::env::var_os("GSQL_DATA_DIR") {
+    match std::env::var_os("SQLNOOK_DATA_DIR") {
         Some(dir) => dir.into(),
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("GSql"),
+        None => PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("SqlNook"),
     }
 }
 
@@ -798,7 +798,7 @@ impl Workspace {
             }
             Ok(()) => return true,
         };
-        confirm("Close GSql?", message, "Close", window, cx, |_, cx| cx.quit());
+        confirm("Close SqlNook?", message, "Close", window, cx, |_, cx| cx.quit());
         false
     }
 
@@ -1277,7 +1277,7 @@ impl Workspace {
 
     fn forget_connection(&mut self, c: SavedConnection, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
-        let message = format!("{} and its stored password will be removed from GSql.", c.title());
+        let message = format!("{} and its stored password will be removed from SqlNook.", c.title());
         confirm("Forget connection?", message, "Forget", window, cx, move |_, cx| {
             let _ = this.update(cx, |this, cx| {
                 let _ = this.store.delete_connection(c.id);

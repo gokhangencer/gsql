@@ -310,7 +310,7 @@ pub(crate) mod tests {
 
     impl Repository {
         pub fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("gsql-git-{name}-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("sqlnook-git-{name}-{}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             let this = Self(path);
             for args in [
@@ -413,7 +413,7 @@ pub(crate) mod tests {
         repo.write("a.sql", "1");
         repo.stage("a.sql", true);
         assert_eq!(commit(&repo.0, "x"), Err(Error::Failed("not today".into())));
-        let plain = std::env::temp_dir().join(format!("gsql-git-plain-{}", std::process::id()));
+        let plain = std::env::temp_dir().join(format!("sqlnook-git-plain-{}", std::process::id()));
         fs::create_dir_all(&plain).unwrap();
         let result = status(&plain);
         fs::remove_dir_all(&plain).unwrap();

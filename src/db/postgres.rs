@@ -171,7 +171,7 @@ impl Driver for Postgres {
                 }
                 Message::CopyInResponse(_) => {
                     let mut refusal = BytesMut::new();
-                    let sent = match frontend::copy_fail("GSql cannot send data for COPY FROM STDIN", &mut refusal) {
+                    let sent = match frontend::copy_fail("SqlNook cannot send data for COPY FROM STDIN", &mut refusal) {
                         Ok(()) => self.send(&refusal).await,
                         Err(e) => Err(e),
                     };
@@ -268,7 +268,7 @@ impl Postgres {
         };
         let database = if options.database.is_empty() { DEFAULT_DATABASE } else { &options.database };
         let parameters =
-            [("user", user.as_str()), ("database", database), ("application_name", "GSql"), ("client_encoding", "UTF8")];
+            [("user", user.as_str()), ("database", database), ("application_name", "SqlNook"), ("client_encoding", "UTF8")];
         let mut request = BytesMut::new();
         let io = |e: io::Error| e.to_string();
         frontend::startup_message(parameters, &mut request).map_err(io)?;
@@ -311,7 +311,7 @@ impl Postgres {
                     scram.as_mut().ok_or("Unexpected sign-in message.")?.finish(body.data()).map_err(io)?;
                 }
                 Message::AuthenticationGss | Message::AuthenticationSspi | Message::AuthenticationKerberosV5 => {
-                    return Err("The server wants a Windows or Kerberos sign-in, which GSql does not support for \
+                    return Err("The server wants a Windows or Kerberos sign-in, which SqlNook does not support for \
                         PostgreSQL. Use a user with a password."
                         .into());
                 }
