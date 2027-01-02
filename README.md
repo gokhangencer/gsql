@@ -2,7 +2,8 @@
 
 <img src="assets/app/icon.png" width="96" align="right" alt="">
 
-A small, fast SQL client in Rust for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS.
+A small, fast SQL client in Rust for SQL Server, PostgreSQL, MySQL/MariaDB and Oracle, with the shortcuts of SSMS: a
+lightweight alternative to SSMS and Azure Data Studio.
 One file, no installation. Windows only for now.
 
 SqlNook was called GSql before version 0.2. Connections, history, tabs and passwords of GSql move over at the first
